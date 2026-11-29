@@ -7,7 +7,7 @@ import unicodedata
 from typing import Optional
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, Depends, HTTPException, Response, Query
+from fastapi import FastAPI, Depends, HTTPException, Response, Query, BackgroundTasks
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
@@ -122,6 +122,15 @@ class DailyChecklistEntry(Base):
     comment: Mapped[Optional[str]]=mapped_column(Text, nullable=True)
     product: Mapped[Product]=relationship()
 
+class PushSubscription(Base):
+    __tablename__='push_subscriptions'
+    id: Mapped[int]=mapped_column(primary_key=True)
+    user_id: Mapped[int]=mapped_column(ForeignKey('users.id',ondelete='CASCADE'), index=True)
+    endpoint: Mapped[str]=mapped_column(Text, unique=True)
+    p256dh: Mapped[str]=mapped_column(String(512))
+    auth: Mapped[str]=mapped_column(String(512))
+    created_at: Mapped[datetime]=mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
 def supplier_key(value: str) -> str:
     normalized=unicodedata.normalize('NFKC',value).casefold()
     return re.sub(r'[\s\-‐‑‒–—]+','',normalized)
@@ -186,6 +195,8 @@ class OrderUpdate(BaseModel): items: list[ItemIn]=Field(min_length=1); planned_d
 class OrderApprovalIn(BaseModel): is_approved: bool
 class OrderReturnIn(BaseModel): comment: str=Field(min_length=1,max_length=1000)
 class ChecklistEntryIn(BaseModel): state: str; quantity: Optional[float]=Field(default=None,gt=0); unit: Optional[str]=Field(default=None,max_length=40); comment: Optional[str]=Field(default=None,max_length=1000)
+class PushSubscriptionIn(BaseModel): endpoint: str=Field(min_length=20,max_length=2048); keys: dict[str,str]
+class PushSubscriptionDeleteIn(BaseModel): endpoint: str=Field(min_length=20,max_length=2048)
 
 app=FastAPI(title='Kitchen Orders API', version='1.0.0')
 app.add_middleware(CORSMiddleware, allow_origins=os.getenv('CORS_ORIGINS','http://localhost:8080').split(','), allow_credentials=True, allow_methods=['*'], allow_headers=['*'])
@@ -303,9 +314,69 @@ def init_db():
         normalize_supplier_records(db)
         db.commit()
 
+VAPID_PUBLIC_KEY=os.getenv('VAPID_PUBLIC_KEY','').strip()
+VAPID_PRIVATE_KEY=os.getenv('VAPID_PRIVATE_KEY','').strip()
+VAPID_SUBJECT=os.getenv('VAPID_SUBJECT','mailto:admin@example.com').strip()
+
+def queue_order_push(background_tasks: BackgroundTasks, db: Session, order: Order):
+    if not VAPID_PUBLIC_KEY or not VAPID_PRIVATE_KEY:
+        return
+    subscriptions=[{'id':s.id,'endpoint':s.endpoint,'keys':{'p256dh':s.p256dh,'auth':s.auth}}
+                   for s in db.query(PushSubscription).join(User).filter(User.role=='chef',User.active.is_(True)).all()]
+    if not subscriptions:
+        return
+    payload=json.dumps({'title':f'Новая заявка от {order.author.name}',
+                        'body':f'{len(order.items)} позиций · закупка {order_kitchen_date(order).strftime("%d.%m.%Y")}',
+                        'url':'/','tag':f'kitchen-order-{order.id}',
+                        'icon':'/icons/icon-192.png?v=20261123-company',
+                        'badge':'/icons/icon-192.png?v=20261123-company'},ensure_ascii=False)
+    background_tasks.add_task(deliver_order_push,subscriptions,payload,VAPID_PRIVATE_KEY,VAPID_SUBJECT)
+
+def deliver_order_push(subscriptions: list[dict], payload: str, private_key: str, subject: str):
+    from pywebpush import WebPushException, webpush
+    expired=[]
+    for subscription in subscriptions:
+        try:
+            webpush(subscription_info={k:v for k,v in subscription.items() if k!='id'},
+                    data=payload,vapid_private_key=private_key,vapid_claims={'sub':subject},
+                    ttl=60*60,timeout=8)
+        except WebPushException as exc:
+            status=getattr(getattr(exc,'response',None),'status_code',None)
+            if status in (404,410): expired.append(subscription['id'])
+        except Exception:
+            continue
+    if expired:
+        with SessionLocal() as db:
+            db.query(PushSubscription).filter(PushSubscription.id.in_(expired)).delete(synchronize_session=False)
+            db.commit()
+
 @app.get('/api/health')
 def health(db: Session=Depends(get_db)):
     db.execute(__import__('sqlalchemy').text('SELECT 1')); return {'status':'ok'}
+
+@app.get('/api/push/config')
+def push_config(u: User=Depends(current_user)):
+    enabled=bool(VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY)
+    return {'enabled':enabled,'public_key':VAPID_PUBLIC_KEY if enabled else None}
+
+@app.post('/api/push/subscriptions')
+def save_push_subscription(body: PushSubscriptionIn, db: Session=Depends(get_db), u: User=Depends(require_role('chef'))):
+    if not VAPID_PUBLIC_KEY or not VAPID_PRIVATE_KEY: raise HTTPException(503,'Push-уведомления ещё не настроены на сервере')
+    p256dh=body.keys.get('p256dh','').strip(); auth=body.keys.get('auth','').strip()
+    if not p256dh or not auth: raise HTTPException(400,'Браузер не передал ключи push-подписки')
+    subscription=db.query(PushSubscription).filter_by(endpoint=body.endpoint).first()
+    if subscription:
+        subscription.user_id=u.id;subscription.p256dh=p256dh;subscription.auth=auth
+    else:
+        db.add(PushSubscription(user_id=u.id,endpoint=body.endpoint,p256dh=p256dh,auth=auth))
+    db.commit()
+    return {'ok':True}
+
+@app.delete('/api/push/subscriptions')
+def delete_push_subscription(body: PushSubscriptionDeleteIn, db: Session=Depends(get_db), u: User=Depends(require_role('chef'))):
+    db.query(PushSubscription).filter_by(user_id=u.id,endpoint=body.endpoint).delete(synchronize_session=False)
+    db.commit()
+    return {'ok':True}
 
 @app.post('/api/auth/login')
 def login(body: LoginIn, response: Response, db: Session=Depends(get_db)):
@@ -342,9 +413,13 @@ def categories(db: Session=Depends(get_db), u: User=Depends(current_user)):
     return [r[0] for r in db.query(Product.category).filter(Product.active.is_(True)).distinct().order_by(Product.category).all()]
 
 @app.post('/api/products')
-def create_product(body: ProductIn, db: Session=Depends(get_db), u: User=Depends(require_role('chef'))):
-    if body.supplier_id and not db.get(Supplier,body.supplier_id): raise HTTPException(400,'Поставщик не найден')
-    p=Product(**body.model_dump(),needs_supplier=body.supplier_id is None)
+def create_product(body: ProductIn, db: Session=Depends(get_db), u: User=Depends(require_role('chef','provisioner'))):
+    name=body.name.strip();category=body.category.strip()
+    if not name or not category: raise HTTPException(400,'Укажите название продукта и категорию')
+    supplier=db.get(Supplier,body.supplier_id) if body.supplier_id else None
+    if body.supplier_id and (not supplier or not supplier.active): raise HTTPException(400,'Активный поставщик не найден')
+    values=body.model_dump();values.update(name=name,category=category,unit=body.unit.strip() if body.unit and body.unit.strip() else None,needs_supplier=supplier is None)
+    p=Product(**values)
     db.add(p); db.commit(); db.refresh(p); return product_json(p)
 
 @app.put('/api/products/{product_id}')
@@ -395,7 +470,7 @@ def skip_remaining_checklist_entries(planned_date: date, db: Session=Depends(get
     return checklist_json(checklist)
 
 @app.post('/api/checklists/{planned_date}/submit')
-def submit_daily_checklist(planned_date: date, db: Session=Depends(get_db), u: User=Depends(require_role('souschef'))):
+def submit_daily_checklist(planned_date: date, background_tasks: BackgroundTasks, db: Session=Depends(get_db), u: User=Depends(require_role('souschef'))):
     validate_planned_date(planned_date)
     checklist=ensure_checklist(db,u,planned_date)
     pending=sum(entry.state=='pending' for entry in checklist.entries)
@@ -416,6 +491,7 @@ def submit_daily_checklist(planned_date: date, db: Session=Depends(get_db), u: U
     checklist.completed_at=datetime.now(timezone.utc)
     db.commit();db.refresh(checklist)
     if order: db.refresh(order)
+    if order: queue_order_push(background_tasks,db,order)
     return {'checklist':checklist_json(checklist),'order':order_json(order) if order else None}
 
 @app.get('/api/suppliers')
@@ -423,8 +499,8 @@ def suppliers(db: Session=Depends(get_db), u: User=Depends(current_user)):
     return [{'id':s.id,'name':s.name,'active':s.active} for s in db.query(Supplier).order_by(Supplier.name).all()]
 
 @app.post('/api/suppliers')
-def create_supplier(body: SupplierIn, db: Session=Depends(get_db), u: User=Depends(require_role('chef'))):
-    name=canonical_supplier_name(body.name)
+def create_supplier(body: SupplierIn, db: Session=Depends(get_db), u: User=Depends(require_role('chef','provisioner'))):
+    name=canonical_supplier_name(body.name.strip())
     if not name: raise HTTPException(400,'Укажите название поставщика')
     existing=next((supplier for supplier in db.query(Supplier).all() if supplier_key(supplier.name)==supplier_key(name)),None)
     if existing: raise HTTPException(409,f'Поставщик уже существует: {canonical_supplier_name(existing.name)}')
@@ -460,7 +536,7 @@ def delete_user(user_id: int, db: Session=Depends(get_db), u: User=Depends(requi
     return {'ok':True,'user_id':x.id,'active':False}
 
 @app.post('/api/orders')
-def create_order(body: OrderIn, db: Session=Depends(get_db), u: User=Depends(require_role('souschef','chef'))):
+def create_order(body: OrderIn, background_tasks: BackgroundTasks, db: Session=Depends(get_db), u: User=Depends(require_role('souschef','chef'))):
     if len(body.items)>200: raise HTTPException(400,'В одной заявке может быть не более 200 позиций')
     validate_planned_date(body.planned_date)
     order=Order(author_id=u.id,planned_date=body.planned_date,status='Отправлена',is_approved=False,comment=body.comment)
@@ -469,7 +545,9 @@ def create_order(body: OrderIn, db: Session=Depends(get_db), u: User=Depends(req
         p=db.get(Product,entry.product_id)
         if not p or not p.active: raise HTTPException(400,'Один из товаров больше недоступен')
         order.items.append(OrderItem(product_id=p.id,product_name=p.name,category=p.category,supplier_name=p.supplier.name if p.supplier else (p.source_supplier_label or None),quantity=entry.quantity,unit=(entry.unit.strip() if entry.unit and entry.unit.strip() else p.unit),comment=entry.comment,status='К заказу'))
-    db.commit(); db.refresh(order); return order_json(order)
+    db.commit(); db.refresh(order)
+    if u.role=='souschef': queue_order_push(background_tasks,db,order)
+    return order_json(order)
 
 @app.put('/api/orders/{order_id}')
 def update_order(order_id: int, body: OrderUpdate, db: Session=Depends(get_db), u: User=Depends(require_role('souschef','chef'))):

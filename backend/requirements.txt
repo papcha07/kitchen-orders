@@ -7,3 +7,4 @@ pwdlib[argon2]==0.2.1
 pydantic==2.11.3
 alembic==1.15.2
 openpyxl==3.1.5
+pywebpush==2.5.0
