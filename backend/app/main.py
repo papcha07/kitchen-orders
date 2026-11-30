@@ -620,7 +620,7 @@ def return_order_for_revision(order_id: int, body: OrderReturnIn, db: Session=De
 @app.get('/api/orders')
 def list_orders(status: str='', date_from: Optional[str]=None,date_to: Optional[str]=None, db: Session=Depends(get_db), u: User=Depends(current_user)):
     q=db.query(Order)
-    if u.role=='souschef': q=q.filter(Order.author_id==u.id)
+    if u.role=='souschef': q=q.join(Order.author).filter(User.role=='souschef')
     if u.role=='provisioner': q=q.filter(Order.is_approved.is_(True))
     if status: q=q.filter(Order.status==status)
     if date_from:

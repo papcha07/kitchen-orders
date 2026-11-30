@@ -148,3 +148,4 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 .summary-filter.active{border-color:#ed761f;box-shadow:0 0 0 1px #ed761f,0 0 18px #ed761f24}
 .summary-filter:focus-visible{outline:2px solid #ffb278;outline-offset:3px}
 .clear-order-filter{margin-left:auto}
+.readonly-order-note{padding:4px 7px;border-radius:6px;background:#202d42;color:#aebbd0;font-size:9px}
