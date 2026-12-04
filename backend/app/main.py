@@ -58,6 +58,7 @@ class Product(Base):
     name: Mapped[str]=mapped_column(String(240), index=True)
     category: Mapped[str]=mapped_column(String(160), index=True)
     unit: Mapped[Optional[str]]=mapped_column(String(40), nullable=True)
+    min_order: Mapped[Optional[float]]=mapped_column(Float, nullable=True)
     min_stock: Mapped[Optional[float]]=mapped_column(Float, nullable=True)
     supplier_id: Mapped[Optional[int]]=mapped_column(ForeignKey('suppliers.id'), nullable=True, index=True)
     source_supplier_label: Mapped[Optional[str]]=mapped_column(String(240), nullable=True)
@@ -186,7 +187,7 @@ class LoginIn(BaseModel): login: str; password: str
 class UserIn(BaseModel): name: str; login: str; password: str = Field(min_length=8); role: str
 class UserUpdate(BaseModel): name: str; role: str; active: bool=True; password: Optional[str]=None
 class PasswordChangeIn(BaseModel): current_password: str; new_password: str = Field(min_length=8)
-class ProductIn(BaseModel): name: str; category: str; unit: Optional[str]=None; min_stock: Optional[float]=None; supplier_id: Optional[int]=None; active: bool=True
+class ProductIn(BaseModel): min_order: Optional[float]=Field(default=None, ge=0, allow_inf_nan=False); name: str; category: str; unit: Optional[str]=None; min_stock: Optional[float]=None; supplier_id: Optional[int]=None; active: bool=True
 class SupplierIn(BaseModel): name: str; active: bool=True
 class ItemIn(BaseModel): product_id: int; quantity: float=Field(gt=0); unit: Optional[str]=Field(default=None, max_length=40); comment: Optional[str]=None
 class OrderIn(BaseModel): items: list[ItemIn]=Field(min_length=1); planned_date: date=Field(default_factory=kitchen_today); comment: Optional[str]=None
@@ -207,7 +208,7 @@ def get_db():
     finally: db.close()
 
 def user_json(u: User): return {'id':u.id,'name':u.name,'login':u.login,'role':u.role,'active':u.active,'must_change_password':u.must_change_password,'created_at':u.created_at.isoformat() if u.created_at else None}
-def product_json(p: Product): return {'id':p.id,'name':p.name,'category':p.category,'unit':p.unit,'min_stock':p.min_stock,'supplier_id':p.supplier_id,'supplier_name':p.supplier.name if p.supplier else None,'source_supplier_label':p.source_supplier_label,'needs_supplier':p.needs_supplier,'active':p.active,'terminal_order':p.terminal_order,'terminal_category':p.terminal_category}
+def product_json(p: Product): return {'id':p.id,'name':p.name,'category':p.category,'unit':p.unit,'min_order':p.min_order,'min_stock':p.min_stock,'supplier_id':p.supplier_id,'supplier_name':p.supplier.name if p.supplier else None,'source_supplier_label':p.source_supplier_label,'needs_supplier':p.needs_supplier,'active':p.active,'terminal_order':p.terminal_order,'terminal_category':p.terminal_category}
 def order_kitchen_date(o: Order) -> date:
     if o.planned_date:
         return o.planned_date
@@ -225,7 +226,7 @@ def order_json(o: Order):
 
 def checklist_entry_json(entry: DailyChecklistEntry):
     p=entry.product
-    return {'id':entry.id,'product_id':p.id,'name':p.name,'category':entry.category or p.terminal_category or p.category,'supplier_name':p.supplier.name if p.supplier else (p.source_supplier_label or None),'min_stock':p.min_stock,'default_unit':p.unit,'state':entry.state,'quantity':entry.quantity,'unit':entry.unit or p.unit,'comment':entry.comment,'sort_order':entry.sort_order,'active':p.active}
+    return {'id':entry.id,'product_id':p.id,'name':p.name,'category':entry.category or p.terminal_category or p.category,'supplier_name':p.supplier.name if p.supplier else (p.source_supplier_label or None),'min_order':p.min_order,'min_stock':p.min_stock,'default_unit':p.unit,'state':entry.state,'quantity':entry.quantity,'unit':entry.unit or p.unit,'comment':entry.comment,'sort_order':entry.sort_order,'active':p.active}
 
 def checklist_json(checklist: DailyChecklist):
     entries=[checklist_entry_json(entry) for entry in checklist.entries]
@@ -237,6 +238,11 @@ def ensure_checklist(db: Session, user: User, planned: date) -> DailyChecklist:
         checklist=DailyChecklist(author_id=user.id,planned_date=planned)
         db.add(checklist);db.flush()
     if checklist.completed_at is None:
+        for entry in list(checklist.entries):
+            if not entry.product.active:
+                checklist.entries.remove(entry)
+        db.flush()
+        assigned={entry.product_id for entry in checklist.entries}
         present={entry.sort_order for entry in checklist.entries}
         terminal_path=Path(__file__).resolve().parents[1]/'terminal_catalog.json'
         if not terminal_path.exists(): terminal_path=Path(__file__).resolve().parents[2]/'data'/'terminal_catalog.json'
@@ -244,22 +250,22 @@ def ensure_checklist(db: Session, user: User, planned: date) -> DailyChecklist:
         products=db.query(Product).filter(Product.active.is_(True)).order_by(Product.id).all()
         by_name={}
         for p in products:by_name.setdefault(p.name.casefold(),[]).append(p)
-        terminal_names={item['name'].casefold() for item in terminal}
         used={}
         for item in terminal:
             slot=item['terminal_order'];name=item['name'].casefold()
-            if slot in present:continue
             candidates=by_name.get(name,[])
             if not candidates:continue
             category=item['category'].casefold()
             matches=[p for p in candidates if p.category.casefold()==category or (p.terminal_category and p.terminal_category.casefold()==category)]
             source=matches or candidates
             index=used.get((name,category),0);p=source[min(index,len(source)-1)];used[(name,category)]=index+1
+            if slot in present or p.id in assigned: continue
+            assigned.add(p.id)
             checklist.entries.append(DailyChecklistEntry(product_id=p.id,sort_order=slot,category=item['category'],state='pending'))
             present.add(slot)
         for p in products:
             slot=1000000+p.id
-            if p.source_sheet is None and p.name.casefold() not in terminal_names and slot not in present:
+            if p.id not in assigned and slot not in present:
                 checklist.entries.append(DailyChecklistEntry(product_id=p.id,sort_order=slot,category=p.category,state='pending'))
                 present.add(slot)
     db.flush()
@@ -289,7 +295,7 @@ def init_db():
         if not db.query(User).filter(User.role=='chef').first():
             db.add(User(name=os.getenv('ADMIN_NAME','Шеф-повар'),login=os.getenv('ADMIN_LOGIN','admin'),password_hash=hasher.hash(os.getenv('ADMIN_PASSWORD','ChangeMe123!')),role='chef',active=True))
         seed_path=Path(__file__).resolve().parents[1]/'seed.json'
-        if seed_path.exists():
+        if seed_path.exists() and not db.query(Product.id).first():
             data=json.loads(seed_path.read_text(encoding='utf-8'))
             supplier_by_key={}
             for supplier in db.query(Supplier).order_by(Supplier.id).all():
@@ -325,9 +331,9 @@ def queue_order_push(background_tasks: BackgroundTasks, db: Session, order: Orde
                    for s in db.query(PushSubscription).join(User).filter(User.role=='chef',User.active.is_(True)).all()]
     if not subscriptions:
         return
-    payload=json.dumps({'title':f'Новая заявка от {order.author.name}',
-                        'body':f'{len(order.items)} позиций · закупка {order_kitchen_date(order).strftime("%d.%m.%Y")}',
-                        'url':'/','tag':f'kitchen-order-{order.id}',
+    payload=json.dumps({'title':f'Согласовать заявку №{order.id}',
+                        'body':f'{order.author.name} · {len(order.items)} позиций · закупка {order_kitchen_date(order).strftime("%d.%m.%Y")}',
+                        'url':f'/?review={order.id}','tag':f'kitchen-order-{order.id}',
                         'icon':'/icons/icon-192.png?v=20261123-company',
                         'badge':'/icons/icon-192.png?v=20261123-company'},ensure_ascii=False)
     background_tasks.add_task(deliver_order_push,subscriptions,payload,VAPID_PRIVATE_KEY,VAPID_SUBJECT)
@@ -423,14 +429,66 @@ def create_product(body: ProductIn, db: Session=Depends(get_db), u: User=Depends
     db.add(p); db.commit(); db.refresh(p); return product_json(p)
 
 @app.put('/api/products/{product_id}')
-def update_product(product_id: int, body: ProductIn, db: Session=Depends(get_db), u: User=Depends(require_role('chef'))):
+def update_product(product_id: int, body: ProductIn, db: Session=Depends(get_db), u: User=Depends(require_role('chef','provisioner'))):
     p=db.get(Product,product_id)
     if not p: raise HTTPException(404,'Товар не найден')
-    if body.supplier_id and not db.get(Supplier,body.supplier_id): raise HTTPException(400,'Поставщик не найден')
-    for k,v in body.model_dump().items(): setattr(p,k,v)
+    body.name=body.name.strip(); body.category=body.category.strip()
+    if not body.name or not body.category: raise HTTPException(400,"Заполните название и категорию")
+    if body.supplier_id and not db.query(Supplier).filter_by(id=body.supplier_id, active=True).first(): raise HTTPException(400,'Поставщик не найден')
+    for k,v in body.model_dump(exclude_unset=True).items(): setattr(p,k,v)
     if p.terminal_order is not None: p.terminal_category=body.category
     p.needs_supplier=body.supplier_id is None; p.source_supplier_label=None
     db.commit(); db.refresh(p); return product_json(p)
+
+@app.delete('/api/products/{product_id}')
+def remove_product(product_id: int, db: Session=Depends(get_db), u: User=Depends(require_role('chef','provisioner'))):
+    product = db.get(Product, product_id)
+    if not product: raise HTTPException(404, 'Товар не найден')
+    product.active = False
+    db.commit()
+    return {'ok': True}
+
+
+@app.post('/api/products/deduplicate')
+def deduplicate_products(db: Session=Depends(get_db), u: User=Depends(require_role('chef','provisioner'))):
+    seen = set()
+    removed = 0
+    for product in db.query(Product).filter_by(active=True).order_by(Product.id).with_for_update().all():
+        fields = (product.name, product.category, product.terminal_category or product.category,
+                  product.unit, product.source_supplier_label if not product.supplier_id else '')
+        key = tuple(' '.join((value or '').casefold().split()) for value in fields)
+        key += (product.supplier_id, product.min_order, product.min_stock)
+        if key in seen:
+            product.active = False
+            removed += 1
+        seen.add(key)
+    db.commit()
+    return {'removed': removed}
+
+
+@app.put('/api/suppliers/{supplier_id}')
+def update_supplier(supplier_id: int, body: SupplierIn, db: Session=Depends(get_db), u: User=Depends(require_role('chef','provisioner'))):
+    supplier = db.get(Supplier, supplier_id)
+    if not supplier: raise HTTPException(404, 'Поставщик не найден')
+    name = canonical_supplier_name(body.name.strip())
+    if not name: raise HTTPException(400, 'Введите название')
+    if any(supplier_key(s.name) == supplier_key(name) for s in db.query(Supplier).filter(Supplier.id != supplier_id)):
+        raise HTTPException(409, 'Поставщик уже существует')
+    supplier.name = name
+    db.query(Product).filter_by(supplier_id=supplier_id).update({'source_supplier_label': None})
+    db.commit()
+    return {'ok': True}
+
+
+@app.delete('/api/suppliers/{supplier_id}')
+def remove_supplier(supplier_id: int, db: Session=Depends(get_db), u: User=Depends(require_role('chef','provisioner'))):
+    supplier = db.get(Supplier, supplier_id)
+    if not supplier: raise HTTPException(404, 'Поставщик не найден')
+    db.query(Product).filter_by(supplier_id=supplier_id).update({'supplier_id': None, 'source_supplier_label': None, 'needs_supplier': True})
+    db.delete(supplier)
+    db.commit()
+    return {'ok': True}
+
 
 @app.get('/api/checklists/{planned_date}')
 def get_daily_checklist(planned_date: date, db: Session=Depends(get_db), u: User=Depends(require_role('souschef'))):
