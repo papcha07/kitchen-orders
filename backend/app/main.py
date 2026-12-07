@@ -2,7 +2,7 @@ from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import quote
-import json, os, secrets, re
+import json, os, secrets, re, logging, base64
 import unicodedata
 from typing import Optional
 from zoneinfo import ZoneInfo
@@ -324,8 +324,27 @@ VAPID_PUBLIC_KEY=os.getenv('VAPID_PUBLIC_KEY','').strip()
 VAPID_PRIVATE_KEY=os.getenv('VAPID_PRIVATE_KEY','').strip()
 VAPID_SUBJECT=os.getenv('VAPID_SUBJECT','mailto:admin@example.com').strip()
 
-def queue_order_push(background_tasks: BackgroundTasks, db: Session, order: Order):
+def push_configuration_error():
     if not VAPID_PUBLIC_KEY or not VAPID_PRIVATE_KEY:
+        return 'На сервере отсутствуют VAPID-ключи'
+    try:
+        from py_vapid import Vapid
+        from cryptography.hazmat.primitives import serialization
+        vapid = Vapid.from_string(VAPID_PRIVATE_KEY)
+        actual = vapid.public_key.public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+        supplied = base64.urlsafe_b64decode(VAPID_PUBLIC_KEY + '=' * (-len(VAPID_PUBLIC_KEY) % 4))
+        if not secrets.compare_digest(actual, supplied):
+            return 'Публичный и приватный VAPID-ключи не составляют пару'
+    except Exception:
+        return 'Некорректный формат VAPID-ключей на сервере'
+    if not VAPID_SUBJECT.startswith(('mailto:', 'https://')) or VAPID_SUBJECT == 'mailto:admin@example.com':
+        return 'Задайте рабочий email в VAPID_SUBJECT в формате mailto:адрес'
+    return None
+
+
+def queue_order_push(background_tasks: BackgroundTasks, db: Session, order: Order):
+    if push_configuration_error():
+        logging.getLogger(__name__).warning('Push configuration invalid or missing')
         return
     subscriptions=[{'id':s.id,'endpoint':s.endpoint,'keys':{'p256dh':s.p256dh,'auth':s.auth}}
                    for s in db.query(PushSubscription).join(User).filter(User.role=='chef',User.active.is_(True)).all()]
@@ -341,20 +360,29 @@ def queue_order_push(background_tasks: BackgroundTasks, db: Session, order: Orde
 def deliver_order_push(subscriptions: list[dict], payload: str, private_key: str, subject: str):
     from pywebpush import WebPushException, webpush
     expired=[]
+    result={'sent':0,'failed':0,'expired':0,'statuses':[]}
     for subscription in subscriptions:
         try:
             webpush(subscription_info={k:v for k,v in subscription.items() if k!='id'},
                     data=payload,vapid_private_key=private_key,vapid_claims={'sub':subject},
                     ttl=60*60,timeout=8)
+            result['sent'] += 1
         except WebPushException as exc:
             status=getattr(getattr(exc,'response',None),'status_code',None)
+            result['failed'] += 1
+            result['statuses'].append(status)
+            logging.getLogger(__name__).warning('Push delivery failed subscription=%s status=%s', subscription['id'], status)
             if status in (404,410): expired.append(subscription['id'])
-        except Exception:
-            continue
+        except Exception as exc:
+            result['failed'] += 1
+            logging.getLogger(__name__).warning('Push delivery error subscription=%s type=%s', subscription['id'], type(exc).__name__)
     if expired:
         with SessionLocal() as db:
             db.query(PushSubscription).filter(PushSubscription.id.in_(expired)).delete(synchronize_session=False)
             db.commit()
+
+    result['expired'] = len(expired)
+    return result
 
 @app.get('/api/health')
 def health(db: Session=Depends(get_db)):
@@ -362,12 +390,26 @@ def health(db: Session=Depends(get_db)):
 
 @app.get('/api/push/config')
 def push_config(u: User=Depends(current_user)):
-    enabled=bool(VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY)
-    return {'enabled':enabled,'public_key':VAPID_PUBLIC_KEY if enabled else None}
+    error=push_configuration_error()
+    return {'enabled':error is None,'public_key':VAPID_PUBLIC_KEY if error is None else None,'error':error}
+
+@app.post('/api/push/test')
+def test_push(body: PushSubscriptionDeleteIn, db: Session=Depends(get_db), u: User=Depends(require_role('chef'))):
+    error = push_configuration_error()
+    if error: raise HTTPException(503, error)
+    subscription = db.query(PushSubscription).filter_by(user_id=u.id, endpoint=body.endpoint).first()
+    if not subscription: raise HTTPException(404, 'Подписка устройства не найдена. Подключите push заново.')
+    payload = json.dumps({'title':'Горячий цех', 'body':'Проверка уведомлений. Новые заявки будут приходить сюда.', 'url':'/', 'tag':'kitchen-push-test'}, ensure_ascii=False)
+    result = deliver_order_push([{'id':subscription.id,'endpoint':subscription.endpoint,'keys':{'p256dh':subscription.p256dh,'auth':subscription.auth}}], payload, VAPID_PRIVATE_KEY, VAPID_SUBJECT)
+    if result['expired']: raise HTTPException(410, 'Подписка истекла. Отключите и снова включите push.')
+    if result['failed']: raise HTTPException(502, 'Push-сервис отклонил отправку. Проверьте VAPID-ключи и доступ сервера к push-сервису. Коды: '+str(result['statuses']))
+    return {'ok':True, 'sent':result['sent']}
+
 
 @app.post('/api/push/subscriptions')
 def save_push_subscription(body: PushSubscriptionIn, db: Session=Depends(get_db), u: User=Depends(require_role('chef'))):
-    if not VAPID_PUBLIC_KEY or not VAPID_PRIVATE_KEY: raise HTTPException(503,'Push-уведомления ещё не настроены на сервере')
+    error=push_configuration_error()
+    if error: raise HTTPException(503,error)
     p256dh=body.keys.get('p256dh','').strip(); auth=body.keys.get('auth','').strip()
     if not p256dh or not auth: raise HTTPException(400,'Браузер не передал ключи push-подписки')
     subscription=db.query(PushSubscription).filter_by(endpoint=body.endpoint).first()

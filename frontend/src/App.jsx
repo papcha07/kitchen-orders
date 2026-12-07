@@ -95,26 +95,65 @@ function SummaryTile({label,value,tone,active,onClick}){return <button type="but
 function QuantityDisplay({quantity,unit}){return <span className="quantity-cell"><span>{quantity}</span>{' '}<span className="unit-label">{unit||'ед.'}</span></span>}
 
 function ChefPushSettings({notify}){
- const [state,setState]=useState('loading'),[configured,setConfigured]=useState(false),[subscription,setSubscription]=useState(null),[busy,setBusy]=useState(false);
- useEffect(()=>{let alive=true;const init=async()=>{
-  if(!('Notification' in window)||!('serviceWorker' in navigator)||!('PushManager' in window)){if(alive)setState('unsupported');return}
-  try{const config=await api('/api/push/config');if(!alive)return;setConfigured(config.enabled);if(!config.enabled){setState('not-configured');return}
-   const registration=await navigator.serviceWorker.register('/sw.js');const current=await registration.pushManager.getSubscription();if(!alive)return;setSubscription(current);
-   if(Notification.permission==='denied'){setState('denied');return}
-   if(current&&Notification.permission==='granted'){await api('/api/push/subscriptions',{method:'POST',body:JSON.stringify(current.toJSON())});if(alive)setState('on')}
-   else setState('off');
-  }catch{if(alive)setState('error')}
- };init();return()=>{alive=false}},[]);
- const enable=async()=>{setBusy(true);try{
-  const config=await api('/api/push/config');if(!config.enabled){setConfigured(false);setState('not-configured');return}
-  const permission=await Notification.requestPermission();if(permission!=='granted'){setState(permission==='denied'?'denied':'off');return}
-  const registration=await navigator.serviceWorker.register('/sw.js');const current=await registration.pushManager.getSubscription();
-  const created=current||await registration.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:decodeApplicationServerKey(config.public_key)});
-  await api('/api/push/subscriptions',{method:'POST',body:JSON.stringify(created.toJSON())});setSubscription(created);setConfigured(true);setState('on');notify('Push-уведомления включены на этом устройстве');
- }catch(e){notify(e.message||'Не удалось включить уведомления')}finally{setBusy(false)}};
- const disable=async()=>{setBusy(true);try{if(subscription){await api('/api/push/subscriptions',{method:'DELETE',body:JSON.stringify({endpoint:subscription.endpoint})});await subscription.unsubscribe()}setSubscription(null);setState('off');notify('Уведомления отключены на этом устройстве')}catch(e){notify(e.message)}finally{setBusy(false)}};
- const labels={loading:'Проверяем настройки устройства…',on:'Уведомления включены на этом устройстве',off:'Уведомления выключены на этом устройстве','not-configured':'Push ещё не настроен на сервере',denied:'Разрешение запрещено в настройках браузера',unsupported:'Этот браузер не поддерживает web push',error:'Не удалось проверить push-подписку'};
- return <section className="panel push-settings"><div className="push-copy"><span className="push-icon"><Bell size={18}/></span><div><b>Уведомления о новых заявках</b><small>Шеф получит push, когда су-шеф отправит заявку.</small><small className={`push-state ${state==='on'?'enabled':''}`}>{labels[state]}</small><small className="push-hint">На iPhone/iPad сначала добавьте сайт на экран «Домой».</small>{!configured&&state==='not-configured'&&<small className="push-hint">Администратору нужно добавить VAPID_PUBLIC_KEY и VAPID_PRIVATE_KEY в переменные сервера.</small>}</div></div><button className={state==='on'?'secondary push-toggle':'primary push-toggle'} disabled={busy||state==='loading'||state==='unsupported'||state==='denied'||state==='not-configured'||state==='error'} onClick={state==='on'?disable:enable}>{state==='on'?<><BellOff size={15}/>{busy?'Отключаем…':'Отключить'}</>:<><Bell size={15}/>{busy?'Подключаем…':'Включить push'}</>}</button></section>
+ const [state,setState]=useState('loading'),[subscription,setSubscription]=useState(null),[busy,setBusy]=useState(false),[error,setError]=useState(''),[retry,setRetry]=useState(0);
+ const prepared=useRef(null);
+ useEffect(()=>{
+  let alive=true;
+  prepared.current=null;setState('loading');setError('');
+  async function init(){
+   if(!('Notification' in window)||!('serviceWorker' in navigator)||!('PushManager' in window)){if(alive)setState('unsupported');return}
+   try {
+    const config=await api('/api/push/config');
+    if(!config.enabled){if(alive){setState('not-configured');setError(config.error||'Push не настроен на сервере')}return}
+    await navigator.serviceWorker.register('/sw.js');
+    const registration=await navigator.serviceWorker.ready;
+    let current=await registration.pushManager.getSubscription();
+    const key=decodeApplicationServerKey(config.public_key);
+    if(current){
+     const previous=current.options.applicationServerKey;
+     if(!previous||String(new Uint8Array(previous))!==String(key)){
+      await api('/api/push/subscriptions',{method:'DELETE',body:JSON.stringify({endpoint:current.endpoint})});
+      await current.unsubscribe();current=null;
+     }
+    }
+    if(!alive)return;
+    prepared.current={registration,key};setSubscription(current);
+    if(Notification.permission==='denied'){setState('denied');return}
+    if(current){await api('/api/push/subscriptions',{method:'POST',body:JSON.stringify(current.toJSON())});if(alive)setState('on')}
+    else setState('off');
+   }catch(e){if(alive){setState('error');setError(e.message)}}
+  }
+  init();return()=>{alive=false};
+ },[retry]);
+ async function enable(){
+  if(!prepared.current)return;
+  setBusy(true);setError('');
+  try {
+   // Subscribe directly from the click handler to preserve Safari user activation.
+   const {registration,key}=prepared.current;
+   const created=subscription||await registration.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:key});
+   setSubscription(created);
+   await api('/api/push/subscriptions',{method:'POST',body:JSON.stringify(created.toJSON())});
+   setState('on');notify('Push включены на этом устройстве');
+  }catch(e){setError(e.message||'Не удалось подключить push');setState(Notification.permission==='denied'?'denied':'off')}finally{setBusy(false)}
+ }
+ async function disable(){
+  setBusy(true);setError('');
+  try{
+   if(subscription){
+    await api('/api/push/subscriptions',{method:'DELETE',body:JSON.stringify({endpoint:subscription.endpoint})});
+    await subscription.unsubscribe();
+   }
+   setSubscription(null);setState('off');
+  }catch(e){setError(e.message)}finally{setBusy(false)}
+ }
+ async function test(){
+  setBusy(true);setError('');
+  try{await api('/api/push/test',{method:'POST',body:JSON.stringify({endpoint:subscription.endpoint})});notify('Push-сервис принял проверочное уведомление. Проверьте устройство.')}
+  catch(e){setError(e.message)}finally{setBusy(false)}
+ }
+ const labels={loading:'Проверяем настройки устройства…',on:'Уведомления включены на этом устройстве',off:'Уведомления выключены на этом устройстве','not-configured':'Push не настроен на сервере',denied:'Разрешите уведомления для сайта в настройках браузера',unsupported:'Web push недоступен в этом браузере',error:'Не удалось подключить уведомления'};
+ return <section className="panel push-settings"><div className="push-copy"><span className="push-icon"><Bell size={18}/></span><div><b>Уведомления о новых заявках</b><small>Шеф получит push, когда су-шеф отправит заявку.</small><small className={state==='on'?'push-state enabled':'push-state'}>{labels[state]}</small><small className="push-hint">На iPhone/iPad откройте сайт с экрана «Домой» и включите push в этом приложении.</small>{error&&<small role="alert" className="push-hint">{error}</small>}</div></div><div className="stack">{state==='on'?<><button className="primary" disabled={busy} onClick={test}>Проверить уведомление</button><button className="secondary" disabled={busy} onClick={disable}>Отключить push</button></>:<button className="primary" disabled={busy||state!=='off'} onClick={enable}>{busy?'Подключаем…':'Включить push'}</button>}{state!=='loading'&&<button className="text-button" disabled={busy} onClick={()=>setRetry(v=>v+1)}>Проверить настройки заново</button>}</div></section>
 }
 
 function ProvisionerCatalog({notify}){
