@@ -3,7 +3,7 @@ import { Search, LogOut, ClipboardList, ShoppingBasket, Users, Package, ChevronD
 
 const api=async(path,options={})=>{
   const res=await fetch(path,{credentials:'include',headers:{'Content-Type':'application/json',...(options.headers||{})},...options});
-  if(!res.ok){let message='Не удалось выполнить запрос';try{message=(await res.json()).detail||message}catch{};throw new Error(message)}
+  if(!res.ok){let message='Не удалось выполнить запрос';try{const detail=(await res.json()).detail;message=Array.isArray(detail)?detail.map(item=>item.msg).join('; '):(detail||message)}catch{};throw new Error(message)}
   if(res.status===204)return null;return res.json();
 };
 const roleNames={chef:'Шеф-повар',souschef:'Су-шеф',provisioner:'Закупщик'};
@@ -210,40 +210,49 @@ const isUnassignedProduce=p=>{
  return /овощ|гриб|фрукт|ягод/.test(category)||/физалис|шпинат/.test(name);
 };
 
+function CatalogConfirm({message,busy,onConfirm,onClose}){
+ return <div className="modal-backdrop"><section className="modal-card" role="dialog" aria-modal="true" aria-label="Подтвердите удаление"><h2>Подтвердите действие</h2><p>{message}</p><div className="editor-actions"><button type="button" className="secondary" disabled={busy} onClick={onClose}>Отмена</button><button type="button" className="primary" disabled={busy} onClick={onConfirm}>{busy?'Выполняем…':'Подтвердить'}</button></div></section></div>
+}
+
 function SupplierRow({supplier, refresh, notify}){
- const [name,setName]=useState(supplier.name);
+ const [name,setName]=useState(supplier.name),[confirm,setConfirm]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState('');
+ useEffect(()=>setName(supplier.name),[supplier.name]);
  async function change(remove){
-   if(remove && !window.confirm('Удалить поставщика «'+supplier.name+'»? Его товары останутся без поставщика.')) return;
+   setBusy(true);setError('');
    try {
      await api('/api/suppliers/'+supplier.id, remove ? {method:'DELETE'} : {method:'PUT',body:JSON.stringify({name})});
-     await refresh();
+     await refresh();setConfirm(false);
      notify(remove?'Поставщик удалён':'Поставщик сохранён');
-   } catch(e){notify(e.message)}
+   } catch(e){setConfirm(false);setError(e.message)}finally{setBusy(false)}
  }
- return <form className="stack" onSubmit={e=>{e.preventDefault();change(false)}}><input aria-label={'Название поставщика '+supplier.name} required maxLength="200" value={name} onChange={e=>setName(e.target.value)}/><button className="save-small">Сохранить</button><button type="button" className="text-button" onClick={()=>change(true)}>Удалить</button></form>
+ return <><form className="stack supplier-edit-row" onSubmit={e=>{e.preventDefault();change(false)}}><input aria-label={'Название поставщика '+supplier.name} required maxLength="200" value={name} onChange={e=>setName(e.target.value)}/><button type="submit" disabled={busy} className="save-small">{busy?'Сохраняем…':'Сохранить'}</button><button type="button" disabled={busy} className="text-button" onClick={()=>setConfirm(true)}>Удалить</button>{error&&<div className="error" role="alert">{error}</div>}</form>{confirm&&<CatalogConfirm message={'Удалить поставщика «'+supplier.name+'»? Его товары останутся без поставщика.'} busy={busy} onConfirm={()=>change(true)} onClose={()=>setConfirm(false)}/>}</>
 }
 
 function CatalogManager({products,suppliers,refresh,notify}){
- const [search,setSearch]=useState('');
+ const [search,setSearch]=useState(''),[confirmation,setConfirmation]=useState(null),[busy,setBusy]=useState(false),[error,setError]=useState('');
  const [sort,setSort]=useState('name');
  const rows=products.filter(p=>p.active && [p.name,p.category,p.supplier_name].join(' ').toLowerCase().includes(search.toLowerCase()));
  rows.sort((a,b)=>(sort==='supplier' && (a.supplier_name||'Без поставщика').localeCompare(b.supplier_name||'Без поставщика','ru')) || a.name.localeCompare(b.name,'ru'));
  async function remove(product){
-   const message=product?'Удалить «'+product.name+'» из каталога?':'Убрать повторные карточки с одинаковыми названием, категорией, единицей, поставщиком и минимумами?';
-   if(!window.confirm(message)) return;
+   setConfirmation({product,message:product?'Удалить «'+product.name+'» из каталога?':'Убрать повторные карточки с одинаковыми названием, категорией, единицей, поставщиком и минимумами?'});
+ }
+ async function executeRemove(){
+   const product=confirmation.product;
+   setBusy(true);setError('');
+
    try {
      const result=await api(product?'/api/products/'+product.id:'/api/products/deduplicate',{method:product?'DELETE':'POST'});
-     await refresh();
+     await refresh();setConfirmation(null);
      notify(product?'Товар удалён':'Удалено дублей: '+result.removed);
-   } catch(e){notify(e.message)}
+   } catch(e){setConfirmation(null);setError(e.message)}finally{setBusy(false)}
  }
- const save=async(p,form)=>{try{await api(`/api/products/${p.id}`,{method:'PUT',body:JSON.stringify({...form,min_order:form.min_order===''?null:Number(form.min_order),min_stock:form.min_stock===''?null:Number(form.min_stock),supplier_id:form.supplier_id===''?null:Number(form.supplier_id),active:p.active})});await refresh();notify('Карточка продукта сохранена')}catch(e){notify(e.message)}};
- return <section className="panel catalog-manager"><div className="panel-title"><div><p className="eyebrow">ТОВАРЫ И КАТЕГОРИИ</p><h2>Справочник продуктов</h2><p className="muted">Уточните единицы, категории и поставщиков.</p></div><span className="count-soft">{products.length}</span></div><div className="searchbox catalog-admin-search"><Search size={16}/><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Поиск по продуктам и поставщикам"/></div><label>Сортировка<select value={sort} onChange={e=>setSort(e.target.value)}><option value="name">По алфавиту</option><option value="supplier">По поставщику</option></select></label><button className="secondary" onClick={()=>remove(null)}>Удалить дубли</button><div className="catalog-edit-list">{rows.slice(0,160).map(p=><CatalogRow key={p.id} product={p} suppliers={suppliers} onSave={save} onRemove={remove}/>)}</div>{rows.length>160&&<p className="muted">Показаны первые 160 результатов. Уточните поиск.</p>}</section>
+ const save=async(p,form)=>{setBusy(true);setError('');try{await api(`/api/products/${p.id}`,{method:'PUT',body:JSON.stringify({...form,min_order:form.min_order===''?null:Number(form.min_order),min_stock:form.min_stock===''?null:Number(form.min_stock),supplier_id:form.supplier_id===''?null:Number(form.supplier_id),active:p.active})});await refresh();notify('Карточка продукта сохранена')}catch(e){setError(e.message)}finally{setBusy(false)}};
+ return <section className="panel catalog-manager"><div className="panel-title"><div><p className="eyebrow">ТОВАРЫ И КАТЕГОРИИ</p><h2>Справочник продуктов</h2><p className="muted">Уточните единицы, категории и поставщиков.</p></div><span className="count-soft">{products.length}</span></div><div className="searchbox catalog-admin-search"><Search size={16}/><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Поиск по продуктам и поставщикам"/></div><label>Сортировка<select value={sort} onChange={e=>setSort(e.target.value)}><option value="name">По алфавиту</option><option value="supplier">По поставщику</option></select></label>{error&&<div className="error" role="alert">{error}</div>}<button type="button" disabled={busy} className="secondary" onClick={()=>remove(null)}>Удалить дубли</button><div className="catalog-edit-list">{rows.slice(0,160).map(p=><CatalogRow key={p.id} product={p} suppliers={suppliers} onSave={save} onRemove={remove} busy={busy}/>)}</div>{rows.length>160&&<p className="muted">Показаны первые 160 результатов. Уточните поиск.</p>}{confirmation&&<CatalogConfirm message={confirmation.message} busy={busy} onConfirm={executeRemove} onClose={()=>setConfirmation(null)}/>}</section>
 }
-function CatalogRow({product:p,suppliers,onSave,onRemove}){
+function CatalogRow({product:p,suppliers,onSave,onRemove,busy}){
  const [form,setForm]=useState({name:p.name,category:p.category,unit:p.unit||'',min_order:p.min_order??'',min_stock:p.min_stock??'',supplier_id:p.supplier_id||''});
  useEffect(()=>setForm({name:p.name,category:p.category,unit:p.unit||'',min_order:p.min_order??'',min_stock:p.min_stock??'',supplier_id:p.supplier_id||''}),[p.id,p.name,p.category,p.unit,p.min_order,p.min_stock,p.supplier_id]);
- return <form className="catalog-edit-row" onSubmit={e=>{e.preventDefault();onSave(p,form)}}><div className="catalog-edit-name"><label>Название<input required value={form.name} onChange={e=>setForm({...form,name:e.target.value})}/></label><small>{p.needs_supplier?'Поставщик требует подтверждения':(p.supplier_name||'Поставщик не назначен')}</small></div><label className="catalog-edit-field"><span>Категория</span><input aria-label={`Категория для ${p.name}`} value={form.category} onChange={e=>setForm({...form,category:e.target.value})} placeholder="Категория"/></label><label className="catalog-edit-field"><span>Единица измерения</span><input className={`unit-value-control ${form.unit?'unit-selected':''}`} aria-label={`Единица измерения для ${p.name}`} list={`unit-options-${p.id}`} value={form.unit} onChange={e=>setForm({...form,unit:e.target.value})} placeholder="кг, шт., л…"/><datalist id={`unit-options-${p.id}`}>{['кг','г','л','мл','шт.','уп.','короб','пачка','бут.'].map(unit=><option key={unit} value={unit}/>)}</datalist></label><label className="catalog-edit-field"><span>Поставщик</span><select aria-label={`Поставщик для ${p.name}`} value={form.supplier_id} onChange={e=>setForm({...form,supplier_id:e.target.value})}><option value="">Без поставщика</option>{suppliers.filter(s=>s.active).map(s=><option value={s.id} key={s.id}>{s.name}</option>)}</select></label><label>Минимальный заказ<input type="number" min="0" step="any" value={form.min_order} onChange={e=>setForm({...form,min_order:e.target.value})}/></label><button className="save-small" type="submit">Сохранить</button><button type="button" className="text-button" onClick={()=>onRemove(p)}>Удалить</button></form>
+ return <form className="catalog-edit-row" onSubmit={e=>{e.preventDefault();onSave(p,form)}}><div className="catalog-edit-name"><label>Название<input required value={form.name} onChange={e=>setForm({...form,name:e.target.value})}/></label><small>{p.needs_supplier?'Поставщик требует подтверждения':(p.supplier_name||'Поставщик не назначен')}</small></div><label className="catalog-edit-field"><span>Категория</span><input aria-label={`Категория для ${p.name}`} value={form.category} onChange={e=>setForm({...form,category:e.target.value})} placeholder="Категория"/></label><label className="catalog-edit-field"><span>Единица измерения</span><input className={`unit-value-control ${form.unit?'unit-selected':''}`} aria-label={`Единица измерения для ${p.name}`} list={`unit-options-${p.id}`} value={form.unit} onChange={e=>setForm({...form,unit:e.target.value})} placeholder="кг, шт., л…"/><datalist id={`unit-options-${p.id}`}>{['кг','г','л','мл','шт.','уп.','короб','пачка','бут.'].map(unit=><option key={unit} value={unit}/>)}</datalist></label><label className="catalog-edit-field"><span>Поставщик</span><select aria-label={`Поставщик для ${p.name}`} value={form.supplier_id} onChange={e=>setForm({...form,supplier_id:e.target.value})}><option value="">Без поставщика</option>{suppliers.filter(s=>s.active).map(s=><option value={s.id} key={s.id}>{s.name}</option>)}</select></label><label>Минимальный заказ<input type="number" min="0" step="any" value={form.min_order} onChange={e=>setForm({...form,min_order:e.target.value})}/></label><button className="save-small" disabled={busy} type="submit">{busy?'Сохраняем…':'Сохранить'}</button><button type="button" className="text-button" disabled={busy} onClick={()=>onRemove(p)}>Удалить</button></form>
 }
 
 function AdminView({user,notify}){

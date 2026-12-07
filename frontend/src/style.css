@@ -149,3 +149,10 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 .summary-filter:focus-visible{outline:2px solid #ffb278;outline-offset:3px}
 .clear-order-filter{margin-left:auto}
 .readonly-order-note{padding:4px 7px;border-radius:6px;background:#202d42;color:#aebbd0;font-size:9px}
+
+.catalog-edit-row{grid-template-columns:minmax(150px,1.35fr) repeat(4,minmax(95px,1fr));gap:12px}
+.catalog-edit-row>button{min-height:40px}
+.catalog-edit-row>label,.catalog-edit-name label{display:flex;flex-direction:column;gap:6px;min-width:0;color:#afbdd1;font-size:12px}
+.catalog-edit-row>button:last-child{color:#ff929d}
+.supplier-edit-row{width:100%;padding:12px 0;border-bottom:1px solid #35465f;min-width:0}
+@media(max-width:900px){.catalog-edit-row{grid-template-columns:repeat(2,minmax(0,1fr))}.catalog-edit-name{grid-column:1/-1}}
