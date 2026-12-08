@@ -375,8 +375,13 @@ def deliver_order_push(subscriptions: list[dict], payload: str, private_key: str
             status=getattr(getattr(exc,'response',None),'status_code',None)
             result['failed'] += 1
             result['statuses'].append(status)
-            logging.getLogger(__name__).warning('Push delivery failed subscription=%s status=%s', subscription['id'], status)
-            if status in (404,410): expired.append(subscription['id'])
+            response_text=getattr(getattr(exc,'response',None),'text','') or ''
+            logging.getLogger(__name__).warning('Push delivery failed subscription=%s status=%s response=%s',
+                                                subscription['id'], status, response_text[:240])
+            # A 403 means the endpoint no longer accepts this VAPID identity
+            # (usually after rotating keys). Remove it so the device can
+            # create a fresh subscription instead of failing every time.
+            if status in (403,404,410): expired.append(subscription['id'])
         except Exception as exc:
             result['failed'] += 1
             logging.getLogger(__name__).warning('Push delivery error subscription=%s type=%s', subscription['id'], type(exc).__name__)
@@ -407,7 +412,7 @@ def test_push(body: PushSubscriptionDeleteIn, db: Session=Depends(get_db), u: Us
     if not subscription: raise HTTPException(404, 'Подписка устройства не найдена. Подключите push заново.')
     payload = json.dumps({'title':'Горячий цех', 'body':'Проверка уведомлений. Новые заявки будут приходить сюда.', 'url':'/', 'tag':'kitchen-push-test'}, ensure_ascii=False)
     result = deliver_order_push([{'id':subscription.id,'endpoint':subscription.endpoint,'keys':{'p256dh':subscription.p256dh,'auth':subscription.auth}}], payload, VAPID_PRIVATE_KEY, VAPID_SUBJECT)
-    if result['expired']: raise HTTPException(410, 'Подписка истекла. Отключите и снова включите push.')
+    if result['expired']: raise HTTPException(410, 'Push-сервис отклонил старую подписку. Нажмите «Отключить push», затем «Включить push» заново.')
     if result['failed']: raise HTTPException(502, 'Push-сервис отклонил отправку. Проверьте VAPID-ключи и доступ сервера к push-сервису. Коды: '+str(result['statuses']))
     return {'ok':True, 'sent':result['sent']}
 
