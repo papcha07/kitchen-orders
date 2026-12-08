@@ -748,15 +748,15 @@ def export_supplier_orders(supplier_name: str=Query(min_length=1), planned_date:
         if planned_date and day!=planned_date: continue
         for item in order.items:
             if (item.supplier_name or 'Без поставщика')==supplier_name:
-                rows.append((day,order.id,order.author.name,item.category,item.product_name,item.quantity,item.unit or '',item.comment or '',item.status))
+                rows.append((item.product_name,item.quantity,item.unit or ''))
     if not rows: raise HTTPException(404,'Для этого поставщика нет согласованных позиций на выбранную дату')
     workbook=Workbook();sheet=workbook.active;sheet.title='Заказ поставщику'
-    sheet.append(['Дата закупки','Заявка','Су-шеф','Категория','Товар','Количество','Единица','Комментарий','Статус'])
+    sheet.append(['Позиция','Количество','Единица'])
     for cell in sheet[1]:
         cell.font=Font(bold=True,color='FFFFFF');cell.fill=PatternFill('solid',fgColor='176849');cell.alignment=Alignment(vertical='center')
-    for row in rows: sheet.append([row[0].strftime('%d.%m.%Y'),*row[1:]])
+    for row in rows: sheet.append(row)
     sheet.freeze_panes='A2';sheet.auto_filter.ref=sheet.dimensions
-    for col,width in {'A':16,'B':12,'C':22,'D':28,'E':48,'F':16,'G':14,'H':38,'I':18}.items():sheet.column_dimensions[col].width=width
+    for col,width in {'A':48,'B':16,'C':16}.items():sheet.column_dimensions[col].width=width
     for row in sheet.iter_rows(min_row=2):
         for cell in row:cell.alignment=Alignment(vertical='top',wrap_text=True)
     content=BytesIO();workbook.save(content);content.seek(0)
