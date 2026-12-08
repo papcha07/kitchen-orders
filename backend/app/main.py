@@ -349,6 +349,7 @@ def queue_order_push(background_tasks: BackgroundTasks, db: Session, order: Orde
     subscriptions=[{'id':s.id,'endpoint':s.endpoint,'keys':{'p256dh':s.p256dh,'auth':s.auth}}
                    for s in db.query(PushSubscription).join(User).filter(User.role=='chef',User.active.is_(True)).all()]
     if not subscriptions:
+        logging.getLogger(__name__).warning('Push skipped order=%s: no active chef subscriptions', order.id)
         return
     payload=json.dumps({'title':f'Согласовать заявку №{order.id}',
                         'body':f'{order.author.name} · {len(order.items)} позиций · закупка {order_kitchen_date(order).strftime("%d.%m.%Y")}',
@@ -356,6 +357,7 @@ def queue_order_push(background_tasks: BackgroundTasks, db: Session, order: Orde
                         'icon':'/icons/icon-192.png?v=20261123-company',
                         'badge':'/icons/icon-192.png?v=20261123-company'},ensure_ascii=False)
     background_tasks.add_task(deliver_order_push,subscriptions,payload,VAPID_PRIVATE_KEY,VAPID_SUBJECT)
+    logging.getLogger(__name__).info('Push queued order=%s subscriptions=%s', order.id, len(subscriptions))
 
 def deliver_order_push(subscriptions: list[dict], payload: str, private_key: str, subject: str):
     from pywebpush import WebPushException, webpush
@@ -382,6 +384,8 @@ def deliver_order_push(subscriptions: list[dict], payload: str, private_key: str
             db.commit()
 
     result['expired'] = len(expired)
+    logging.getLogger(__name__).info('Push delivery result sent=%s failed=%s expired=%s statuses=%s',
+                                      result['sent'], result['failed'], result['expired'], result['statuses'])
     return result
 
 @app.get('/api/health')
@@ -650,7 +654,8 @@ def create_order(body: OrderIn, background_tasks: BackgroundTasks, db: Session=D
     return order_json(order)
 
 @app.put('/api/orders/{order_id}')
-def update_order(order_id: int, body: OrderUpdate, db: Session=Depends(get_db), u: User=Depends(require_role('souschef','chef'))):
+def update_order(order_id: int, body: OrderUpdate, background_tasks: BackgroundTasks,
+                 db: Session=Depends(get_db), u: User=Depends(require_role('souschef','chef'))):
     if len(body.items)>200: raise HTTPException(400,'В одной заявке может быть не более 200 позиций')
     order=db.get(Order,order_id)
     if not order: raise HTTPException(404,'Заявка не найдена')
@@ -671,7 +676,9 @@ def update_order(order_id: int, body: OrderUpdate, db: Session=Depends(get_db), 
     order.is_approved=False
     order.requires_revision=False
     order.review_note=None
-    db.commit(); db.refresh(order); return order_json(order)
+    db.commit(); db.refresh(order)
+    if u.role=='souschef': queue_order_push(background_tasks,db,order)
+    return order_json(order)
 
 @app.delete('/api/orders/{order_id}')
 def delete_order(order_id: int, db: Session=Depends(get_db), u: User=Depends(require_role('souschef','chef'))):
