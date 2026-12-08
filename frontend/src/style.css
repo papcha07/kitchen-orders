@@ -160,3 +160,15 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 .catalog-summary-row>div{min-width:0}.catalog-summary-row b,.catalog-summary-row small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.catalog-summary-row b{font-size:13px}.catalog-summary-row small{margin-top:4px;color:#aab8cc;font-size:11px}.catalog-summary-unit{color:#57db82;font-weight:700;font-size:12px}.catalog-summary-min{color:#b7c5d7;font-size:11px}.catalog-summary-row .secondary{min-height:36px}
 .catalog-pagination{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-top:16px;color:#aab8cc;font-size:12px}.catalog-pagination>div{display:flex;align-items:center;gap:10px}.catalog-pagination .secondary{min-height:35px}
 @media(max-width:700px){.catalog-summary-row{grid-template-columns:minmax(0,1fr) auto;gap:8px}.catalog-summary-row>div{grid-column:1/-1}.catalog-summary-min{display:none}.catalog-pagination{flex-direction:column;align-items:flex-start}.catalog-pagination>div{width:100%;justify-content:space-between}}
+.catalog-filter-bar{display:grid;grid-template-columns:minmax(220px,1fr) minmax(190px,260px) minmax(160px,210px);align-items:end;gap:12px;margin:8px 0 10px}
+.catalog-filter-bar .catalog-admin-search{margin:0;max-width:none}
+.catalog-filter-select{display:flex;flex-direction:column;gap:6px;min-width:0;color:#aebbd0;font-size:11px;font-weight:600}
+.catalog-filter-select select{height:46px;width:100%;min-width:0;padding:0 36px 0 13px;border:1px solid #34445d;border-radius:11px;background:#111c30;color:#e6edf7;font-size:12px;outline:0}
+.catalog-filter-select select:focus{border-color:#dc7a34;box-shadow:0 0 0 3px #d9793023}
+.catalog-filter-footer{display:flex;align-items:center;gap:14px;min-height:30px;margin:0 0 6px;color:#aab8cc;font-size:11px}
+.catalog-filter-footer .text-button{font-size:11px;color:#ffb47a}
+.supplier-directory-search{width:100%;max-width:none;height:40px;margin:3px 0 6px}
+.supplier-directory-search button{display:grid;place-items:center;flex:none;border:0;background:transparent;color:#aab8cc;padding:5px}
+.supplier-directory-search button:hover{color:#ffb47a}
+@media(max-width:900px){.catalog-filter-bar{grid-template-columns:repeat(2,minmax(0,1fr))}.catalog-filter-bar .catalog-admin-search{grid-column:1/-1}}
+@media(max-width:560px){.catalog-filter-bar{grid-template-columns:1fr}.catalog-filter-bar .catalog-admin-search{grid-column:auto}.catalog-filter-footer{flex-wrap:wrap}}
