@@ -323,6 +323,8 @@ def init_db():
 VAPID_PUBLIC_KEY=os.getenv('VAPID_PUBLIC_KEY','').strip()
 VAPID_PRIVATE_KEY=os.getenv('VAPID_PRIVATE_KEY','').strip()
 VAPID_SUBJECT=os.getenv('VAPID_SUBJECT','mailto:admin@example.com').strip()
+if re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', VAPID_SUBJECT):
+    VAPID_SUBJECT='mailto:'+VAPID_SUBJECT
 
 def push_configuration_error():
     if not VAPID_PUBLIC_KEY or not VAPID_PRIVATE_KEY:
