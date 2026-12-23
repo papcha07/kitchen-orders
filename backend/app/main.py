@@ -318,6 +318,9 @@ def init_db():
                 db.add(Product(name=raw['name'],category=raw['category'],unit=raw.get('unit'),min_stock=raw.get('min_stock'),supplier_id=supplier.id if mapped else None,source_supplier_label=supplier.name if mapped else label,needs_supplier=not mapped,source_sheet=raw.get('source'),terminal_order=raw.get('terminal_order'),terminal_category=raw.get('terminal_category')))
                 existing_counts[raw['name']]=existing_counts.get(raw['name'],0)+1
         normalize_supplier_records(db)
+        db.flush()
+        for user in db.query(User).outerjoin(writeoffs.Employee).filter(writeoffs.Employee.id.is_(None)):
+            writeoffs.sync_employee(db, user)
         db.commit()
 
 VAPID_PUBLIC_KEY=os.getenv('VAPID_PUBLIC_KEY','').strip()
@@ -624,7 +627,11 @@ def users(db: Session=Depends(get_db), u: User=Depends(require_role('chef'))): r
 def create_user(body: UserIn, db: Session=Depends(get_db), u: User=Depends(require_role('chef'))):
     if body.role not in ('chef','souschef','provisioner'): raise HTTPException(400,'Недопустимая роль')
     if db.query(User).filter(User.login==body.login.strip()).first(): raise HTTPException(409,'Логин уже используется')
-    x=User(name=body.name.strip(),login=body.login.strip(),password_hash=hasher.hash(body.password),role=body.role,active=True,must_change_password=True); db.add(x); db.commit(); db.refresh(x); return user_json(x)
+    x=User(name=body.name.strip(),login=body.login.strip(),password_hash=hasher.hash(body.password),role=body.role,active=True,must_change_password=True)
+    db.add(x)
+    db.flush()
+    writeoffs.sync_employee(db, x)
+    db.commit(); db.refresh(x); return user_json(x)
 
 @app.put('/api/users/{user_id}')
 def update_user(user_id: int, body: UserUpdate, db: Session=Depends(get_db), u: User=Depends(require_role('chef'))):
@@ -632,6 +639,7 @@ def update_user(user_id: int, body: UserUpdate, db: Session=Depends(get_db), u: 
     if not x: raise HTTPException(404,'Пользователь не найден')
     if x.id==u.id and not body.active: raise HTTPException(400,'Нельзя отключить свой аккаунт')
     if body.role not in ('chef','souschef','provisioner'): raise HTTPException(400,'Недопустимая роль')
+    writeoffs.sync_employee(db, x, body)
     x.name=body.name.strip(); x.role=body.role; x.active=body.active
     if body.password:
         x.password_hash=hasher.hash(body.password); x.must_change_password=True
@@ -643,6 +651,7 @@ def delete_user(user_id: int, db: Session=Depends(get_db), u: User=Depends(requi
     if not x: raise HTTPException(404,'Пользователь не найден')
     if x.id==u.id: raise HTTPException(400,'Нельзя удалить свой аккаунт')
     x.active=False
+    writeoffs.sync_employee(db, x)
     db.commit()
     return {'ok':True,'user_id':x.id,'active':False}
 
@@ -796,6 +805,10 @@ def cancel_order(order_id: int, db: Session=Depends(get_db), u: User=Depends(req
     order=db.get(Order,order_id)
     if not order: raise HTTPException(404,'Заявка не найдена')
     order.status='Отменена'; db.commit(); return order_json(order)
+
+from . import writeoffs
+
+app.include_router(writeoffs.router)
 
 # The Railway image includes the built React app and serves it from the same
 # origin as the API. Local Docker Compose continues to serve the UI via Nginx.
