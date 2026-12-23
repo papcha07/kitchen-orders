@@ -5,3 +5,7 @@ node_modules/
 frontend/node_modules/
 frontend/dist/
 .DS_Store
+work/
+deploy/__pycache__/
+*.dump
+*.partial
