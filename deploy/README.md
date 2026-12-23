@@ -39,4 +39,4 @@ VAPID_SUBJECT=<значение из Railway>
 
 ## Автодеплой
 
-GitHub Actions собирает образ на runner и передает на VPS по SSH. Нужны secrets репозитория `VPS_HOST` (IP), `VPS_SSH_KEY` (закрытый SSH-ключ), `VPS_HOST_KEY` (проверенная запись `known_hosts`). Окружение `timeweb-production` должно быть создано в репозитории. После настройки каждый push в `main` сохраняет дамп перед запуском новой версии и проверяет `/api/health`.
+GitHub Actions собирает образ на runner и передает на VPS по SSH. Нужны secrets репозитория `VPS_HOST` (IP), `VPS_SSH_KEY` (закрытый SSH-ключ), `VPS_HOST_KEY` (проверенная запись `known_hosts`). Окружение `timeweb-production` должно быть создано в репозитории. После настройки включить repository variable `TIMEWEB_DEPLOY_ENABLED=true`. До этого workflow пропускается, чтобы код можно было безопасно разместить в GitHub до готовности сервера. Каждый следующий push в `main` сохраняет дамп перед запуском новой версии и проверяет `/api/health`.

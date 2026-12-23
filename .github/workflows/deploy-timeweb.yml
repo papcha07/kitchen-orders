@@ -10,6 +10,7 @@ concurrency:
 
 jobs:
   deploy:
+    if: ${{ vars.TIMEWEB_DEPLOY_ENABLED == 'true' }}
     runs-on: ubuntu-latest
     environment: timeweb-production
     steps:
