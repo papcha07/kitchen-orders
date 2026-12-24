@@ -463,7 +463,7 @@ def change_password(body: PasswordChangeIn, db: Session=Depends(get_db), u: User
 
 @app.get('/api/products')
 def products(q: str='', category: str='', needs_supplier: Optional[bool]=None, include_inactive: bool=False, db: Session=Depends(get_db), u: User=Depends(current_user)):
-    query=db.query(Product)
+    query=db.query(Product).filter(~writeoffs.only_writeoffs())
     if not (include_inactive and u.role=='chef'): query=query.filter(Product.active.is_(True))
     if q.strip(): query=query.filter(Product.name.ilike(f'%{q.strip()}%'))
     if category: query=query.filter(Product.category==category)
@@ -487,7 +487,7 @@ def create_product(body: ProductIn, db: Session=Depends(get_db), u: User=Depends
 @app.put('/api/products/{product_id}')
 def update_product(product_id: int, body: ProductIn, db: Session=Depends(get_db), u: User=Depends(require_role('chef','provisioner'))):
     p=db.get(Product,product_id)
-    if not p: raise HTTPException(404,'Товар не найден')
+    if not p or p.source_sheet in writeoffs.SOURCES: raise HTTPException(404,'Товар не найден')
     body.name=body.name.strip(); body.category=body.category.strip()
     if not body.name or not body.category: raise HTTPException(400,"Заполните название и категорию")
     if body.supplier_id and not db.query(Supplier).filter_by(id=body.supplier_id, active=True).first(): raise HTTPException(400,'Поставщик не найден')
@@ -499,7 +499,7 @@ def update_product(product_id: int, body: ProductIn, db: Session=Depends(get_db)
 @app.delete('/api/products/{product_id}')
 def remove_product(product_id: int, db: Session=Depends(get_db), u: User=Depends(require_role('chef','provisioner'))):
     product = db.get(Product, product_id)
-    if not product: raise HTTPException(404, 'Товар не найден')
+    if not product or product.source_sheet in writeoffs.SOURCES: raise HTTPException(404, 'Товар не найден')
     product.active = False
     db.commit()
     return {'ok': True}

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { dateLabel, demoReport, endpoint, kinds, meals, money } from './writeoffData'
 
 export default function Report({ summary, today, demo, entries, filters, setFilters, api }) {
+  const [month, setMonth] = useState(today.slice(0, 7))
   const [cursor, setCursor] = useState(null)
   const [result, setResult] = useState(null)
   const [error, setError] = useState('')
@@ -40,6 +41,12 @@ export default function Report({ summary, today, demo, entries, filters, setFilt
   return <section className="wo-panel">
     <div className="wo-between"><h2>{summary ? 'Сводка' : 'Журнал списаний'}</h2>
       {(start || end || kind) && <button onClick={() => filter({ start: '', end: '', kind: '' })}>Сбросить</button>}</div>
+    {!demo && <div className="wo-export">
+      <label>Excel за месяц · все статьи<input type="month" required max={today.slice(0, 7)} value={month}
+        onChange={e => setMonth(e.target.value)}/></label>
+      <button className="wo-primary" disabled={!/^\d{4}-(0[1-9]|1[0-2])$/.test(month) || month > today.slice(0, 7)}
+        onClick={() => window.location.assign(endpoint + '/monthly.xlsx?month=' + month)}>Скачать Excel</button>
+    </div>}
     <div className="wo-filters">
       <label>С<input type="date" value={start} max={today} onChange={e => filter({ start: e.target.value })}/></label>
       <label>По<input type="date" value={end} max={today} onChange={e => filter({ end: e.target.value })}/></label>

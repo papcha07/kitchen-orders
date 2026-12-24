@@ -100,3 +100,24 @@ class WriteoffTest(unittest.TestCase):
         self.assertEqual(self.send().status_code, 403)
         for path in ["", "directory", "summary"]:
             self.assertEqual(self.client.get(path).status_code, 403)
+
+    def test_monthly(self):
+        from io import BytesIO
+        from openpyxl import load_workbook
+        data = dict(name="=1+1", category="Соусы", item_type="Полуфабрикат", **self.price)
+        pid = self.client.post("products", json=data).json()["id"]
+        self.assertEqual(self.client.post("products", json=data).status_code, 409)
+        self.assertFalse(any(p["id"] == pid for p in self.client.get("http://testserver/api/products?include_inactive=true").json()))
+        items = [dict(product_id=pid, quantity=100, unit="г"), dict(product_id=pid, quantity=1, unit="кг")]
+        self.assertEqual(self.send(day="2024-02-29", items=items).status_code, 200)
+        self.assertEqual(self.send(day="2024-03-01").status_code, 200)
+        path = "monthly.xlsx?month=2024-02"
+        book = load_workbook(BytesIO(self.client.get(path).content))
+        self.assertEqual(book["Журнал"].max_row, 3)
+        self.assertEqual(book["Итоги"]["A2"].data_type, "s")
+        self.assertEqual(list(book["Итоги"].values)[1][1:], ("Полуфабрикат", 1.1, "кг", 163.02, 0))
+        self.role = 1
+        self.assertEqual(self.client.post("products", json=data).status_code, 403)
+        self.assertEqual(load_workbook(BytesIO(self.client.get(path).content))["Журнал"].max_row, 1)
+        self.role = 3
+        self.assertEqual(self.client.get(path).status_code, 403)

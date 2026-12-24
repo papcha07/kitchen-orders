@@ -48,11 +48,11 @@ function Workspace({ user, demo, api, notify, initial }) {
   async function update(staff, id, fields) {
     const key = staff ? 'employees' : 'products'
     const list = data[key]
-    const path = staff ? '/employees' : '/prices'
+    const path = staff ? '/employees' : id ? '/prices' : '/products'
     const result = demo ? { id: id || list.length + 1 } :
       await save(path + (id ? '/' + id : ''), fields, id ? 'PUT' : 'POST')
     const next = { ...data, [key]: id ? list.map(row => row.id === id ? { ...row, ...fields } : row) :
-      [...list, { id: result.id, ...fields }] }
+      [{ ...fields, ...result }, ...list] }
     setData(next)
     notify(demo ? 'Пример обновлён' : 'Изменения сохранены')
   }
@@ -66,8 +66,15 @@ function Workspace({ user, demo, api, notify, initial }) {
   </>
 }
 
+function Types({ value, change }) {
+  return <div className="wo-meals wo-types">{['Все', 'Продукт', 'Полуфабрикат'].map((type, i) =>
+    <button key={type} type="button" aria-pressed={value === type} onClick={() => change(type)}>
+      {['Все', 'Продукты', 'Полуфабрикаты'][i]}</button>)}</div>
+}
+
 function Composer({ data, user, post, demo }) {
   const [form, setForm] = useState(() => draft(data, kinds[0], demo))
+  const [type, setType] = useState('Все')
   const [search, setSearch] = useState('')
   const [open, setOpen] = useState(false)
   const [error, setError] = useState('')
@@ -94,7 +101,7 @@ function Composer({ data, user, post, demo }) {
   })
   const missing = lines.filter(line => line.price == null).length
   const total = lines.reduce((sum, line) => sum + (line.amount || 0), 0)
-  const choices = open ? data.products.filter(p => matches(p.name + ' ' + p.category, search)) : []
+  const choices = open ? data.products.filter(p => (type === 'Все' || (p.item_type || 'Продукт') === type) && matches(p.name + ' ' + p.category, search)) : []
   function add(p) {
     change({ items: [...items, { product_id: p.id, quantity: '', unit: p.unit || 'кг' }] })
     setSearch('')
@@ -152,15 +159,16 @@ function Composer({ data, user, post, demo }) {
         <button className="wo-remove" aria-label={'Убрать ' + p.name} type="button" onClick={() => change({ items: items.filter((_, n) => n !== i) })}><Trash2 size={18}/></button>
       </div>)}
       {items.length < 100 && <div ref={picker}>
+        <Types value={type} change={value => { setType(value); setOpen(true) }}/>
         <div className="wo-search"><Search size={19}/><input type="search" aria-label="Добавить продукт" value={search}
-          placeholder="Найти продукт или категорию" onFocus={() => setOpen(true)} onClick={() => setOpen(true)}
+          placeholder="Поиск по названию или категории" onFocus={() => setOpen(true)} onClick={() => setOpen(true)}
           onKeyDown={e => {
             if (e.key === 'Escape') setOpen(false)
             if (e.key === 'Enter') { e.preventDefault(); if (choices.length === 1) add(choices[0]) }
           }} onChange={e => { setSearch(e.target.value); setOpen(true) }}/></div>
         {open && <div className="wo-choices">
           {choices.map(p => <button key={p.id} type="button" onMouseDown={e => e.preventDefault()} onClick={() => add(p)}>
-            <Plus size={18}/><span>{p.name}<small>{p.category} · №{p.id}</small></span><small>{money(p.price)} {p.unit && '/ ' + p.unit}</small></button>)}
+            <Plus size={18}/><span>{p.name}<small>{p.item_type || "Продукт"} · {p.category} · №{p.id}</small></span><small>{money(p.price)} {p.unit && '/ ' + p.unit}</small></button>)}
           {!choices.length && <small>Совпадений нет</small>}
         </div>}
       </div>}
@@ -175,20 +183,23 @@ function Composer({ data, user, post, demo }) {
 }
 
 function Directory({ data, staff, chef, update }) {
+  const [type, setType] = useState('Все')
   const [query, setQuery] = useState('')
   const [edit, setEdit] = useState(null)
   const [limit, setLimit] = useState(30)
   const list = (staff ? data.employees : data.products).filter(r =>
-    matches([r.id, r.name, r.category, r.position].join(' '), query))
+    (staff || type === "Все" || (r.item_type || "Продукт") === type) && matches([r.id, r.name, r.category, r.position].join(' '), query))
   return <section className="wo-panel">
     <div className="wo-between"><h2>{staff ? 'Сотрудники' : 'Каталог продуктов'} · {list.length}</h2>
-      {staff && chef && <button onClick={() => setEdit({ name: '', position: '', active: true })}><Plus size={16}/>Добавить</button>}</div>
+      {chef && <button onClick={() => setEdit(staff ? { name: '', position: '', active: true } :
+        { name: '', category: '', item_type: type === 'Все' ? 'Продукт' : type })}><Plus size={16}/>Добавить</button>}</div>
+    {!staff && <Types value={type} change={setType}/>}
     <div className="wo-search"><Search size={18}/><input type="search" placeholder={staff ? 'Имя или должность' : 'Продукт или категория'}
       value={query} onChange={e => { setQuery(e.target.value); setLimit(30) }}/></div>
-    {edit && <Editor key={edit.id || 'new'} {...{ edit, staff, update }} close={() => setEdit(null)}/>}
+    {edit && <Editor key={edit.id || 'new'} categories={[...new Set(data.products.map(p => p.category))]} {...{ edit, staff, update }} close={() => setEdit(null)}/>}
     {!list.length && <small>Ничего не найдено</small>}
     <div>{list.slice(0, limit).map(row => <div key={row.id} className="wo-row">
-      <div><b>{row.name}</b><small>ID {row.id} · {staff ? row.position : row.category}</small></div>
+      <div><b>{row.name}</b><small>ID {row.id} · {staff ? row.position : (row.item_type || 'Продукт') + ' · ' + row.category}</small></div>
       {staff ? <small>{row.active ? 'Работает' : 'Не работает'}</small> :
         <span>{money(row.price)}<small>{row.unit ? 'за ' + row.unit : 'Ед. не задана'}</small></span>}
       {chef && <button onClick={() => setEdit(row)}>{staff ? 'Изменить' : 'Цена и ед.'}</button>}
@@ -197,9 +208,9 @@ function Directory({ data, staff, chef, update }) {
   </section>
 }
 
-function Editor({ edit, staff, update, close }) {
+function Editor({ categories, edit, staff, update, close }) {
   const [fields, setFields] = useState(staff ?
-    { name: edit.name, position: edit.position, active: edit.active } : { price: edit.price ?? '', unit: edit.unit || 'кг' })
+    { name: edit.name, position: edit.position, active: edit.active } : { ...(!edit.id ? edit : {}), price: edit.price ?? '', unit: edit.unit || 'кг' })
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const dialog = useRef()
@@ -218,6 +229,11 @@ function Editor({ edit, staff, update, close }) {
       values.position = fields.position.trim()
       if (!values.name || !values.position) return setError('Заполните имя и должность')
     } else {
+      if (!edit.id) {
+        values.name = fields.name.trim()
+        values.category = fields.category.trim()
+        if (!values.name || !values.category) return setError('Заполните название и категорию')
+      }
       values.price = fields.price.trim().replace(',', '.') || null
       if (values.price && !/^\d{1,10}(\.\d{1,2})?$/.test(values.price)) return setError('Укажите цену в рублях с точностью до копейки')
     }
@@ -227,7 +243,7 @@ function Editor({ edit, staff, update, close }) {
   }
   return <dialog ref={dialog} onCancel={close} aria-label={staff ? 'Данные сотрудника' : 'Цена продукта'}>
     <form className="wo-panel" onSubmit={submit}>
-      <h2>{staff ? 'Данные сотрудника' : edit.name}</h2>
+      <h2>{staff ? 'Данные сотрудника' : edit.name || 'Новая позиция'}</h2>
       {staff ? <>
         <label>Фамилия и имя<input required maxLength={160} {...bind('name')}/></label>
         <label>Должность<input required maxLength={100} {...bind('position')}/></label>
@@ -235,6 +251,12 @@ function Editor({ edit, staff, update, close }) {
           <option value="true">Работает</option><option value="false">Не работает</option></select></label>
         <small>Изменения в справочнике не меняют доступ к приложению.</small>
       </> : <>
+        {!edit.id && <>
+          <label>Тип<select {...bind('item_type')}><option>Продукт</option><option>Полуфабрикат</option></select></label>
+          <label>Название<input required maxLength={240} {...bind('name')}/></label>
+          <label>Категория<input required list="wo-categories" maxLength={160} {...bind('category')}/></label>
+          <datalist id="wo-categories">{categories.map(c => <option key={c} value={c}/>)}</datalist>
+        </>}
         <label>Единица измерения<select {...bind('unit')}>{units.map(u => <option key={u}>{u}</option>)}</select></label>
         <label>Цена за {fields.unit}, ₽<input inputMode="decimal" placeholder="Без цены" {...bind('price')}/></label>
         <small>Цена применяется к новым списаниям. Прошлые суммы сохранятся.</small>

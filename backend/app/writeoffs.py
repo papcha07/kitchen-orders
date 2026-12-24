@@ -115,14 +115,66 @@ def unit_for(product, tariff):
     return {"кг": "кг", "г": "г", "гр": "г", "л": "л", "шт": "шт."}.get(unit)
 
 
+# These rows share the ledger's product FK but are inactive for purchasing.
+SOURCES = {"writeoff:product": "Продукт", "writeoff:prep": "Полуфабрикат"}
+
+
+def only_writeoffs():
+    return func.coalesce(Product.source_sheet, "").in_(tuple(SOURCES))
+
+
+def available():
+    return Product.active.is_(True) | only_writeoffs()
+
+
+def item_type(product):
+    return SOURCES.get(product.source_sheet, "Продукт")
+
+
+class CatalogIn(Input):
+    name: str = Field(min_length=1, max_length=240)
+    category: str = Field(min_length=1, max_length=160)
+    item_type: Literal["Продукт", "Полуфабрикат"]
+    unit: Unit | None = None
+    price: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
+
+
+def add_catalog_item(db, body):
+    name = " ".join(body.name.split())
+    if body.price is not None and not body.unit:
+        raise HTTPException(400, "Выберите единицу для цены")
+    if db.get_bind().dialect.name == "postgresql":
+        db.query(func.pg_advisory_xact_lock(804213)).one()
+    def key(value):
+        value = " ".join(value.casefold().split())
+        return value.removeprefix("пф ") if body.item_type == "Полуфабрикат" else value
+    for p in db.query(Product).filter(available()):
+        if item_type(p) == body.item_type and key(p.name) == key(name):
+            raise HTTPException(409, "Такая позиция уже есть в каталоге")
+    product = Product(name=name, category=body.category, active=False,
+                      source_sheet=next(k for k, v in SOURCES.items() if v == body.item_type))
+    db.add(product)
+    db.flush()
+    if body.unit:
+        db.add(Tariff(product_id=product.id, unit=body.unit, price=body.price))
+    return product
+
+
+@router.post("/products")
+def create_item(body: CatalogIn, db: Session = Depends(get_db), u: User = Depends(chef)):
+    product = add_catalog_item(db, body)
+    db.commit()
+    return {"id": product.id, "name": product.name}
+
+
 @router.get("/directory")
 def directory(db: Session = Depends(get_db), u: User = Depends(kitchen)):
-    products = db.query(Product, Tariff).outerjoin(Tariff).filter(Product.active.is_(True)).order_by(Product.name)
+    products = db.query(Product, Tariff).outerjoin(Tariff).filter(available()).order_by(Product.name)
     staff = db.query(Employee).order_by(Employee.name)
     if u.role != "chef":
         staff = staff.filter(Employee.active.is_(True))
     return {"today": kitchen_today(), "products": [
-        {"id": p.id, "name": p.name, "category": p.category, "unit": unit_for(p, t),
+        {"id": p.id, "name": p.name, "category": p.category, "item_type": item_type(p), "unit": unit_for(p, t),
          "price": str(t.price) if t and t.price is not None else None} for p, t in products
     ], "employees": [
         {"id": e.id, "name": e.name, "position": e.position, "active": e.active} for e in staff
@@ -150,7 +202,7 @@ def edit_employee(employee_id: int, body: StaffIn, db: Session = Depends(get_db)
 @router.put("/prices/{product_id}")
 def set_price(product_id: int, body: PriceIn, db: Session = Depends(get_db), u: User = Depends(chef)):
     product = db.get(Product, product_id)
-    if not product or not product.active:
+    if not product or (not product.active and product.source_sheet not in SOURCES):
         raise HTTPException(404, "Продукт не найден")
     db.merge(Tariff(product_id=product_id, **body.model_dump()))
     db.commit()
@@ -189,7 +241,7 @@ def post(body: Posting, db: Session = Depends(get_db), u: User = Depends(kitchen
         raise HTTPException(400, "Сотрудник недоступен. Обновите справочник")
     ids = {i.product_id for i in body.items}
     products = {p.id: (p, t) for p, t in db.query(Product, Tariff).outerjoin(Tariff)
-                .filter(Product.id.in_(ids), Product.active.is_(True))}
+                .filter(Product.id.in_(ids), available())}
     if len(products) != len(ids):
         raise HTTPException(400, "Продукт больше недоступен. Обновите каталог")
     for line, item in enumerate(body.items):
@@ -254,3 +306,70 @@ def summary(start: date | None = None, end: date | None = None, kind: Kind | Non
             "period": total(period),
             "groups": [{"kind": k, "meal": m, "amount": a or 0, "count": n}
                        for k, m, a, n in groups.group_by(Entry.kind, Entry.meal)]}
+
+
+@router.get("/monthly.xlsx")
+def monthly(month: str, db: Session = Depends(get_db), u: User = Depends(kitchen)):
+    from calendar import monthrange
+    from io import BytesIO
+    from fastapi.responses import Response
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    try:
+        first = date.fromisoformat(month + "-01")
+        if first.strftime("%Y-%m") != month:
+            raise ValueError
+    except ValueError:
+        raise HTTPException(400, "Выберите год и месяц")
+    last = first.replace(day=monthrange(first.year, first.month)[1])
+    rows = filtered(db, u, None, first, last).join(Product).add_entity(Product).order_by(Entry.day, Entry.id)
+    book = Workbook()
+    book.properties.title = f"Списания за {month}"
+    totals = book.active
+    totals.title = "Итоги"
+    journal = book.create_sheet("Журнал")
+    totals.append(["Позиция", "Тип", "Количество", "Ед.", "Сумма, ₽", "Строк без цены"])
+    journal.append(["Дата", "Статья", "Приём пищи", "Сотрудник", "Позиция", "Тип", "Количество",
+                    "Ед.", "Цена, ₽", "Сумма, ₽", "Причина", "Комментарий", "Автор"])
+    groups = {}
+    for row, product in rows:
+        kind = item_type(product)
+        journal.append([row.day, row.kind, row.meal, row.employee, row.product, kind, row.quantity,
+                        row.unit, row.price, row.amount, row.reason, row.comment, row.author])
+        unit = "кг" if row.unit == "г" else row.unit
+        key = (row.product_id, unit)
+        group = groups.setdefault(key, [row.product, kind, Decimal(0), unit, None, 0])
+        group[2] += row.quantity / 1000 if row.unit == "г" else row.quantity
+        if row.amount is None:
+            group[5] += 1
+        else:
+            group[4] = (group[4] or 0) + row.amount
+    for line in sorted(groups.values(), key=lambda line: line[0].casefold()):
+        totals.append(line)
+    totals.append(["Итого по ценам", None, None, None,
+                   sum(g[4] or 0 for g in groups.values()), sum(g[5] for g in groups.values())])
+    for sheet, widths, money_column in [(totals, [48, 23, 18, 10, 20, 22], 5),
+                                        (journal, [16, 22, 18, 32, 48, 22, 17, 10, 18, 20, 38, 42, 30], 10)]:
+        sheet.oddHeader.center.text = f"Списания за {month} · {sheet.title}"
+        sheet.sheet_view.showGridLines = False
+        sheet.freeze_panes = "B2"
+        for i, width in enumerate(widths, 1):
+            sheet.column_dimensions[get_column_letter(i)].width = width
+        end = sheet.max_row - int(sheet is totals)
+        sheet.auto_filter.ref = f"A1:{get_column_letter(len(widths))}{end}"
+        for cells in sheet:
+            for cell in cells:
+                if isinstance(cell.value, str):
+                    cell.data_type = "s"
+                if cell.row == 1 or cell.row > end:
+                    cell.fill = PatternFill("solid", fgColor="19334B")
+                    cell.font = Font(bold=True, color="FFFFFF")
+                if cell.column == money_column:
+                    cell.number_format = '#,##0.00'
+    output = BytesIO()
+    book.save(output)
+    return Response(output.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="writeoffs-{month}.xlsx"',
+                             "Cache-Control": "private, no-store"})
