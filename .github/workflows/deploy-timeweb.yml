@@ -4,50 +4,34 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions: {}
+
 concurrency:
   group: kitchen-timeweb-production
   cancel-in-progress: false
 
 jobs:
   deploy:
-    if: ${{ vars.TIMEWEB_DEPLOY_ENABLED == 'true' }}
+    if: github.ref == 'refs/heads/main' && vars.TIMEWEB_DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     environment: timeweb-production
     steps:
-      - uses: actions/checkout@v4
-      - name: Build application image
-        run: docker build --tag kitchen-app:${{ github.sha }} .
-      - name: Package image
-        run: docker save kitchen-app:${{ github.sha }} | gzip -1 > /tmp/kitchen-app.tar.gz
-      - name: Check deployment credentials
+      - name: Deploy main and verify application
         env:
           HOST: ${{ secrets.VPS_HOST }}
           KEY: ${{ secrets.VPS_SSH_KEY }}
           HOST_KEY: ${{ secrets.VPS_HOST_KEY }}
         run: |
-          test -n "$HOST" && test -n "$KEY" && test -n "$HOST_KEY"
-          printf '%s\n' "$KEY" > /tmp/kitchen-ssh-key
-          chmod 600 /tmp/kitchen-ssh-key
-          printf '%s\n' "$HOST_KEY" > /tmp/kitchen-known-hosts
-      - name: Send image and deploy
-        env:
-          HOST: ${{ secrets.VPS_HOST }}
-          REVISION: ${{ github.sha }}
-        run: |
-          cat /tmp/kitchen-app.tar.gz | ssh -i /tmp/kitchen-ssh-key -o UserKnownHostsFile=/tmp/kitchen-known-hosts -o StrictHostKeyChecking=yes root@"$HOST" 'gzip -dc | docker load'
-          ssh -i /tmp/kitchen-ssh-key -o UserKnownHostsFile=/tmp/kitchen-known-hosts -o StrictHostKeyChecking=yes root@"$HOST" "REVISION=$REVISION sh -s" <<'REMOTE'
-          set -eu
-          cd /srv/kitchen
-          sh backup-server.sh
-          docker tag "kitchen-app:$REVISION" kitchen-app:current
-          docker compose -f compose.prod.yml up -d app caddy
-          for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
-            if docker compose -f compose.prod.yml exec -T app python -c "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=5).status == 200"; then
-              docker image prune -af
-              exit 0
-            fi
-            sleep 5
-          done
-          docker compose -f compose.prod.yml logs --tail=80 app
-          exit 1
-          REMOTE
+          set -euo pipefail
+          umask 077
+          : "${HOST:?}" "${KEY:?}" "${HOST_KEY:?}"
+          dir=$(mktemp -d)
+          trap 'rm -f "$dir/key" "$dir/known_hosts"; rmdir "$dir"' EXIT
+          printf '%s\n' "$KEY" > "$dir/key"
+          printf '%s\n' "$HOST_KEY" > "$dir/known_hosts"
+          unset KEY
+          ssh -T -n -i "$dir/key" -o BatchMode=yes -o IdentitiesOnly=yes \
+            -o ConnectTimeout=20 -o ServerAliveInterval=30 \
+            -o UserKnownHostsFile="$dir/known_hosts" -o StrictHostKeyChecking=yes \
+            root@"$HOST" "deploy $GITHUB_SHA"
