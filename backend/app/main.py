@@ -195,7 +195,7 @@ class ItemStatusIn(BaseModel): status: str
 class OrderUpdate(BaseModel): items: list[ItemIn]=Field(min_length=1); planned_date: date; comment: Optional[str]=None
 class OrderApprovalIn(BaseModel): is_approved: bool
 class OrderReturnIn(BaseModel): comment: str=Field(min_length=1,max_length=1000)
-class ChecklistEntryIn(BaseModel): state: str; quantity: Optional[float]=Field(default=None,gt=0); unit: Optional[str]=Field(default=None,max_length=40); comment: Optional[str]=Field(default=None,max_length=1000)
+class ChecklistEntryIn(BaseModel): search: str = Field(default='',max_length=240); state: str; quantity: Optional[float]=Field(default=None,gt=0); unit: Optional[str]=Field(default=None,max_length=40); comment: Optional[str]=Field(default=None,max_length=1000)
 class PushSubscriptionIn(BaseModel): endpoint: str=Field(min_length=20,max_length=2048); keys: dict[str,str]
 class PushSubscriptionDeleteIn(BaseModel): endpoint: str=Field(min_length=20,max_length=2048)
 
@@ -561,7 +561,14 @@ def update_checklist_entry(planned_date: date, entry_id: int, body: ChecklistEnt
     entry=db.query(DailyChecklistEntry).filter_by(id=entry_id,checklist_id=checklist.id).first()
     if not entry: raise HTTPException(404,'Позиция не найдена в этом списке')
     next_unreviewed=db.query(DailyChecklistEntry).filter(DailyChecklistEntry.checklist_id==checklist.id,DailyChecklistEntry.state=='pending').order_by(DailyChecklistEntry.sort_order).first()
-    if next_unreviewed and entry.sort_order>next_unreviewed.sort_order: raise HTTPException(400,'Сначала пройдите предыдущие позиции списка')
+    if not entry.product.active:
+        raise HTTPException(400, "Товар удалён. Обновите список")
+    if next_unreviewed and entry.sort_order > next_unreviewed.sort_order:
+        term = body.search.strip().casefold()
+        row = checklist_entry_json(entry)
+        searchable = " ".join(row[k] or "" for k in ("name", "category", "supplier_name")).casefold()
+        if body.state not in ("quantity", "pending") or not term or term not in searchable:
+            raise HTTPException(400, "Сначала пройдите предыдущие позиции списка")
     if body.state not in ('pending','skip','quantity'): raise HTTPException(400,'Выберите количество или прочерк')
     if body.state=='quantity' and (body.quantity is None or body.quantity<=0): raise HTTPException(400,'Введите количество больше нуля')
     entry.state=body.state
@@ -570,18 +577,6 @@ def update_checklist_entry(planned_date: date, entry_id: int, body: ChecklistEnt
     entry.comment=(body.comment.strip() if body.comment and body.comment.strip() else None) if body.state=='quantity' else None
     db.commit();db.refresh(entry)
     return checklist_entry_json(entry)
-
-@app.post('/api/checklists/{planned_date}/skip-remaining')
-def skip_remaining_checklist_entries(planned_date: date, db: Session=Depends(get_db), u: User=Depends(require_role('souschef'))):
-    validate_planned_date(planned_date)
-    checklist=db.query(DailyChecklist).filter_by(author_id=u.id,planned_date=planned_date).first()
-    if not checklist: raise HTTPException(404,'Чек-лист не найден')
-    if checklist.completed_at: raise HTTPException(400,'Список уже завершён')
-    pending=db.query(DailyChecklistEntry).filter_by(checklist_id=checklist.id,state='pending').all()
-    for entry in pending:
-        entry.state='skip';entry.quantity=None;entry.unit=None;entry.comment=None
-    db.commit();db.refresh(checklist)
-    return checklist_json(checklist)
 
 @app.post('/api/checklists/{planned_date}/submit')
 def submit_daily_checklist(planned_date: date, background_tasks: BackgroundTasks, db: Session=Depends(get_db), u: User=Depends(require_role('souschef'))):
@@ -657,6 +652,8 @@ def delete_user(user_id: int, db: Session=Depends(get_db), u: User=Depends(requi
 
 @app.post('/api/orders')
 def create_order(body: OrderIn, background_tasks: BackgroundTasks, db: Session=Depends(get_db), u: User=Depends(require_role('souschef','chef'))):
+    if u.role == "souschef":
+        raise HTTPException(403, "Завершите чек-лист для отправки заявки")
     if len(body.items)>200: raise HTTPException(400,'В одной заявке может быть не более 200 позиций')
     validate_planned_date(body.planned_date)
     order=Order(author_id=u.id,planned_date=body.planned_date,status='Отправлена',is_approved=False,comment=body.comment)
@@ -666,7 +663,6 @@ def create_order(body: OrderIn, background_tasks: BackgroundTasks, db: Session=D
         if not p or not p.active: raise HTTPException(400,'Один из товаров больше недоступен')
         order.items.append(OrderItem(product_id=p.id,product_name=p.name,category=p.category,supplier_name=p.supplier.name if p.supplier else (p.source_supplier_label or None),quantity=entry.quantity,unit=(entry.unit.strip() if entry.unit and entry.unit.strip() else p.unit),comment=entry.comment,status='К заказу'))
     db.commit(); db.refresh(order)
-    if u.role=='souschef': queue_order_push(background_tasks,db,order)
     return order_json(order)
 
 @app.put('/api/orders/{order_id}')

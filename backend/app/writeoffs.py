@@ -17,7 +17,7 @@ kitchen = require_role("chef", "souschef")
 chef = require_role("chef")
 Kind = Literal["Питание", "Порча", "На сотрудника", "На учредителя"]
 Meal = Literal["Завтрак", "Обед", "Ужин"]
-Unit = Literal["кг", "г", "л", "шт."]
+Unit = Literal["кг", "г", "л", "мл", "шт.", "уп.", "короб", "пачка", "бут.", "порция"]
 roles = {"chef": "Шеф-повар", "souschef": "Су-шеф", "provisioner": "Закупщик"}
 
 
@@ -112,11 +112,16 @@ def unit_for(product, tariff):
     if tariff:
         return tariff.unit
     unit = (product.unit or "").strip().lower().rstrip(".")
-    return {"кг": "кг", "г": "г", "гр": "г", "л": "л", "шт": "шт."}.get(unit)
+    return {"кг": "кг", "г": "г", "гр": "г", "л": "л", "мл": "мл", "шт": "шт.", "уп":"уп.", "короб":"короб", "пачка":"пачка", "бут":"бут.", "порция":"порция"}.get(unit)
 
 
 # These rows share the ledger's product FK but are inactive for purchasing.
 SOURCES = {"writeoff:product": "Продукт", "writeoff:prep": "Полуфабрикат"}
+
+
+ARCHIVED = {"archived:product": "writeoff:product", "archived:prep": "writeoff:prep"}
+SOURCES_ACTIVE = dict(SOURCES)
+SOURCES.update({key: SOURCES[value] for key, value in ARCHIVED.items()})
 
 
 def only_writeoffs():
@@ -124,7 +129,7 @@ def only_writeoffs():
 
 
 def available():
-    return Product.active.is_(True) | only_writeoffs()
+    return Product.active.is_(True) | Product.source_sheet.in_(tuple(SOURCES_ACTIVE))
 
 
 def item_type(product):
@@ -148,11 +153,13 @@ def add_catalog_item(db, body):
     def key(value):
         value = " ".join(value.casefold().split())
         return value.removeprefix("пф ") if body.item_type == "Полуфабрикат" else value
-    for p in db.query(Product).filter(available()):
+    for p in db.query(Product):
         if item_type(p) == body.item_type and key(p.name) == key(name):
+            if not p.active and p.source_sheet not in SOURCES_ACTIVE:
+                raise HTTPException(409, "Позиция в разделе «Удалённые». Восстановите её")
             raise HTTPException(409, "Такая позиция уже есть в каталоге")
     product = Product(name=name, category=body.category, active=False,
-                      source_sheet=next(k for k, v in SOURCES.items() if v == body.item_type))
+                      source_sheet=next(k for k, v in SOURCES_ACTIVE.items() if v == body.item_type))
     db.add(product)
     db.flush()
     if body.unit:
@@ -169,16 +176,34 @@ def create_item(body: CatalogIn, db: Session = Depends(get_db), u: User = Depend
 
 @router.get("/directory")
 def directory(db: Session = Depends(get_db), u: User = Depends(kitchen)):
-    products = db.query(Product, Tariff).outerjoin(Tariff).filter(available()).order_by(Product.name)
+    products = db.query(Product, Tariff).outerjoin(Tariff).order_by(Product.name)
+    if u.role != "chef":
+        products = products.filter(available())
     staff = db.query(Employee).order_by(Employee.name)
     if u.role != "chef":
         staff = staff.filter(Employee.active.is_(True))
     return {"today": kitchen_today(), "products": [
-        {"id": p.id, "name": p.name, "category": p.category, "item_type": item_type(p), "unit": unit_for(p, t),
+        {"id": p.id, "name": p.name, "category": p.category, "item_type": item_type(p), "shared": p.source_sheet not in SOURCES, "archived": not p.active and p.source_sheet not in SOURCES_ACTIVE, "unit": unit_for(p, t),
          "price": str(t.price) if t and t.price is not None else None} for p, t in products
     ], "employees": [
         {"id": e.id, "name": e.name, "position": e.position, "active": e.active} for e in staff
     ]}
+
+
+@router.put("/products/{product_id}/archive")
+def archive(product_id: int, archived: bool, db: Session = Depends(get_db), u: User = Depends(chef)):
+    p = db.query(Product).filter_by(id=product_id).with_for_update().first()
+    if not p:
+        raise HTTPException(404, "Позиция не найдена")
+    if p.source_sheet in SOURCES:
+        if archived and p.source_sheet in SOURCES_ACTIVE:
+            p.source_sheet = next(k for k, v in ARCHIVED.items() if v == p.source_sheet)
+        elif not archived and p.source_sheet in ARCHIVED:
+            p.source_sheet = ARCHIVED[p.source_sheet]
+    else:
+        p.active = not archived
+    db.commit()
+    return {"id": product_id, "archived": archived}
 
 
 @router.post("/employees")
@@ -202,7 +227,7 @@ def edit_employee(employee_id: int, body: StaffIn, db: Session = Depends(get_db)
 @router.put("/prices/{product_id}")
 def set_price(product_id: int, body: PriceIn, db: Session = Depends(get_db), u: User = Depends(chef)):
     product = db.get(Product, product_id)
-    if not product or (not product.active and product.source_sheet not in SOURCES):
+    if not product or (not product.active and product.source_sheet not in SOURCES_ACTIVE):
         raise HTTPException(404, "Продукт не найден")
     db.merge(Tariff(product_id=product_id, **body.model_dump()))
     db.commit()
@@ -211,7 +236,7 @@ def set_price(product_id: int, body: PriceIn, db: Session = Depends(get_db), u: 
 
 def line_price(item, product, tariff):
     base = unit_for(product, tariff)
-    if base and base != item.unit and {base, item.unit} != {"кг", "г"}:
+    if base and base != item.unit and {base, item.unit} not in ({"кг", "г"}, {"л", "мл"}):
         raise HTTPException(400, f"{product.name} — выберите единицу из каталога ({base})")
     if item.unit == "шт." and item.quantity != item.quantity.to_integral_value():
         raise HTTPException(400, "Количество в штуках должно быть целым")
@@ -219,7 +244,7 @@ def line_price(item, product, tariff):
         return None
     if base == item.unit:
         return tariff.price
-    return tariff.price / 1000 if base == "кг" else tariff.price * 1000
+    return tariff.price / 1000 if base in ("кг", "л") else tariff.price * 1000
 
 
 @router.post("")
@@ -301,7 +326,16 @@ def summary(start: date | None = None, end: date | None = None, kind: Kind | Non
 
     period = filtered(db, u, kind, start, end)
     groups = period.with_entities(Entry.kind, Entry.meal, func.sum(Entry.amount), func.count(Entry.id))
-    return {"today": total(filtered(db, u, kind, today, today)),
+    dimensions = (Entry.kind, Entry.meal, Entry.employee_id, Entry.employee,
+                  Entry.product_id, Entry.product, Entry.unit)
+    details = period.with_entities(*dimensions, func.sum(Entry.quantity), func.sum(Entry.amount),
+                                   func.count(Entry.id), func.count(Entry.amount)).group_by(*dimensions)
+    return {"details": [
+                {"kind": k, "meal": m, "employee_id": eid, "employee": name,
+                 "product_id": pid, "product": product, "unit": unit, "quantity": qty,
+                 "amount": amount, "count": n, "missing": n - priced}
+                for k, m, eid, name, pid, product, unit, qty, amount, n, priced in details],
+            "today": total(filtered(db, u, kind, today, today)),
             "month": total(filtered(db, u, kind, today.replace(day=1), today)),
             "period": total(period),
             "groups": [{"kind": k, "meal": m, "amount": a or 0, "count": n}
@@ -338,10 +372,10 @@ def monthly(month: str, db: Session = Depends(get_db), u: User = Depends(kitchen
         kind = item_type(product)
         journal.append([row.day, row.kind, row.meal, row.employee, row.product, kind, row.quantity,
                         row.unit, row.price, row.amount, row.reason, row.comment, row.author])
-        unit = "кг" if row.unit == "г" else row.unit
+        unit = {"г": "кг", "мл": "л"}.get(row.unit, row.unit)
         key = (row.product_id, unit)
         group = groups.setdefault(key, [row.product, kind, Decimal(0), unit, None, 0])
-        group[2] += row.quantity / 1000 if row.unit == "г" else row.quantity
+        group[2] += row.quantity / 1000 if row.unit != unit else row.quantity
         if row.amount is None:
             group[5] += 1
         else:

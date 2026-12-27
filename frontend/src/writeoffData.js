@@ -1,6 +1,6 @@
 export const kinds = ['Питание', 'Порча', 'На сотрудника', 'На учредителя']
 export const meals = ['Завтрак', 'Обед', 'Ужин']
-export const units = ['кг', 'г', 'л', 'шт.']
+export const units = ['кг', 'г', 'л', 'мл', 'шт.', 'уп.', 'короб', 'пачка', 'бут.', 'порция']
 export const endpoint = '/api/writeoffs'
 export const numeric = value => Number(String(value).replace(',', '.'))
 export const money = (value, digits = 2) => value == null ? 'Без цены' :
@@ -10,11 +10,12 @@ export const matches = (text, query) => text.toLowerCase().includes(query.trim()
 
 export function allowedUnits(product) {
   if (!product.unit) return units
+  if (['л','мл'].includes(product.unit)) return ['л','мл']
   return ['кг', 'г'].includes(product.unit) ? ['кг', 'г'] : [product.unit]
 }
 
 export function preview(item, product) {
-  const scale = product.unit === item.unit ? 1 : item.unit === 'г' ? 0.001 : 1000
+  const scale = product.unit === item.unit ? 1 : ['г','мл'].includes(item.unit) ? 0.001 : 1000
   const price = product.price == null ? null : Number(product.price) * scale
   const quantity = numeric(item.quantity)
   const amount = price == null || !Number.isFinite(quantity) ? null :
@@ -67,7 +68,7 @@ export function demoReport(entries, today, { start, end, kind }) {
     count: list.length, missing: list.filter(r => r.amount == null).length,
     amount: list.reduce((sum, row) => sum + (row.amount || 0), 0)
   })
-  return { rows, groups: rows.map(r => ({ ...r, count: 1 })),
+  return { rows, details: rows.map(r => ({ ...r, count: 1, missing: Number(r.amount == null) })), groups: rows.map(r => ({ ...r, count: 1 })),
     period: total(rows), today: total(all.filter(r => r.day === today)),
     month: total(all.filter(r => r.day.slice(0, 7) === today.slice(0, 7))) }
 }

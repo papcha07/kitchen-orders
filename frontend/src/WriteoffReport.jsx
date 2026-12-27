@@ -90,20 +90,57 @@ function Overview({ data, filtered }) {
     {data.period.missing > 0 && <div className="wo-note">В сумму входят только позиции с ценой.</div>}
     {!data.period.count ? <p>За этот период списаний нет</p> :
       <div className="wo-grid">
-        <Chart title="По статьям" labels={kinds} field="kind" groups={data.groups}/>
-        <Chart title="Питание" labels={meals} field="meal" groups={data.groups}/>
+        <Chart title="По статьям" labels={kinds} field="kind" groups={data.groups} details={data.details || []}/>
+        <Chart title="Питание" labels={meals} field="meal" groups={data.groups} details={data.details || []}/>
       </div>}
   </>
 }
 
-function Chart({ title, labels, field, groups }) {
-  const totals = labels.map(label => groups.filter(row => row[field] === label).reduce(
-    (t, r) => ({ sum: t.sum + Number(r.amount), count: t.count + r.count }), { sum: 0, count: 0 }))
-  const max = Math.max(...totals.map(t => t.sum)) || 1
-  return <div className={'wo-chart wo-' + field}><h2>{title}</h2>
-    {totals.map(({ sum, count }, i) => <div key={labels[i]}>
-      <div className="wo-between"><span>{labels[i]} · {count}</span><b>{money(sum)}</b></div>
-      <div className="wo-bar"><div style={{ width: (100 * sum / max) + '%' }}/></div>
-    </div>)}
+const sum = (rows, key) => rows.reduce((n, r) => n + Number(r[key] || 0), 0)
+function groupBy(rows, key) {
+  const groups = new Map()
+  for (const row of rows) {
+    const id = key(row)
+    if (!groups.has(id)) groups.set(id, [])
+    groups.get(id).push(row)
+  }
+  return [...groups.values()].sort((a,b) => sum(b, 'amount') - sum(a, 'amount'))
+}
+
+function Breakdown({ rows, employees = false }) {
+  const groups = groupBy(rows, r => employees ? r.employee_id ?? r.employee :
+    JSON.stringify([r.product_id ?? r.product, {'г':'кг','мл':'л'}[r.unit] || r.unit]))
+  return <div className="wo-detail">{groups.map((items,i) => {
+    const row = items[0]
+    const missing = sum(items,'missing')
+    const unit = {'г':'кг','мл':'л'}[row.unit] || row.unit
+    const quantity = items.reduce((n,r) => n + Number(r.quantity) / (r.unit === unit ? 1 : 1000), 0)
+    const value = missing === sum(items,'count') ? 'Без цены' : money(sum(items,'amount'))
+    const info = <><b>{employees ? row.employee : row.product}</b><span>{value}</span>
+      <small>{employees ? 'Строк · ' + sum(items,'count') :
+        quantity.toLocaleString('ru-RU',{maximumFractionDigits:6}) + ' ' + unit}
+        {missing > 0 && ' · без цены ' + missing}</small></>
+    return employees ? <details key={row.employee_id ?? row.employee}>
+      <summary>{info}</summary><Breakdown rows={items}/>
+    </details> : <div key={i}>{info}</div>
+  })}</div>
+}
+
+function Chart({ title, labels, field, groups, details }) {
+  const totals = labels.map(label => groups.filter(row => row[field] === label))
+  const max = Math.max(1,...totals.map(rows => sum(rows,'amount')))
+  return <div className="wo-chart"><h2>{title}</h2>
+    {labels.map((label, i) => {
+      const rows = details.filter(row => row[field] === label)
+      const amount = sum(totals[i], 'amount')
+      const count = sum(totals[i], 'count')
+      const header = <><div className="wo-between"><span>{label} · {count}</span>
+        <b>{count && sum(rows,'missing') === count ? 'Без цены' : money(amount)}</b></div>
+        <div className="wo-bar"><div style={{width: (100 * amount / max) + '%'}}/></div></>
+      return rows.length ? <details key={label}>
+        <summary>{header}</summary>
+        <Breakdown employees={label === 'На сотрудника'} rows={rows}/>
+      </details> : <div key={label}>{header}</div>
+    })}
   </div>
 }

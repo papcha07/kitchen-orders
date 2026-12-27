@@ -93,3 +93,13 @@
 .wo-export {display:flex;flex-wrap:wrap;gap:12px;align-items:end;background:#1a293e;padding:14px;border-radius:14px}
 .wo-export label {flex:1 1 210px;min-width:0}
 .wo-export button {flex:1 1 150px}
+.wo-chart details {margin-top:12px}
+.wo-chart summary {list-style:none;cursor:pointer;padding:12px 0;font-size:14px}
+.wo-chart summary::-webkit-details-marker {display:none}
+.wo-chart summary::before {content:'›';float:left;color:var(--accent);font-size:20px;line-height:18px;margin-right:10px}
+.wo-chart details[open]>summary::before {transform:rotate(90deg)}
+.wo-chart details[open]>summary {color:var(--accent)}
+.wo-detail {border-left:2px solid var(--edge);padding-left:12px}
+.wo-detail>div,.wo-detail>details {border-top:1px solid var(--edge);margin:0;font-size:14px}
+.wo-detail>div {padding:10px 0}
+.wo-detail span {color:var(--value);display:inline-block;margin-left:10px}

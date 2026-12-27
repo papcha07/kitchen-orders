@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { Check, Plus, Search, Trash2, PlayCircle } from 'lucide-react'
 import { kinds, meals, units, endpoint, numeric, money, draft, matches, preview,
   allowedUnits, demoDirectory, demoEntries } from './writeoffData'
+import CategorySelect from './CategorySelect'
 import Report from './WriteoffReport'
 
 const tabs = ['Оформить', 'Журнал', 'Сводка', 'Каталог продуктов', 'Сотрудники']
@@ -34,7 +35,7 @@ function Workspace({ user, demo, api, notify, initial }) {
   const [data, setData] = useState(initial)
   const [entries, setEntries] = useState(() => demo ? kinds.flatMap((kind, i) =>
     demoEntries(initial, draft(initial, kind, true), user.name, i * 2)).reverse() : [])
-  const [filters, setFilters] = useState({ start: '', end: '', kind: '' })
+  const [filters, setFilters] = useState({ start: initial.today.slice(0, 7) + '-01', end: initial.today, kind: '' })
   const chef = user.role === 'chef'
   const save = async (path, body, method = 'POST') =>
     api(endpoint + path, { method, body: JSON.stringify(body) })
@@ -44,6 +45,16 @@ function Workspace({ user, demo, api, notify, initial }) {
       setEntries([...rows.reverse(), ...entries])
     } else await save('', body)
     notify((demo ? 'Демо · ' : '') + 'Списание в журнале · позиций ' + body.items.length)
+  }
+  async function archive(row) {
+    const action = row.archived ? 'Восстановить' : 'Переместить в удалённые'
+    const scope = row.shared ? 'Списания и закупки' : 'Только списания'
+    if (!window.confirm(action + ' «' + row.name + '»? ' + scope + '. История сохранится.')) return
+    try {
+      if (!demo) await save('/products/' + row.id + '/archive?archived=' + !row.archived, {}, 'PUT')
+      setData(prev => ({ ...prev, products: prev.products.map(p => p.id === row.id ? { ...p, archived: !row.archived } : p) }))
+      notify(row.archived ? 'Позиция восстановлена' : 'Позиция в удалённых')
+    } catch (e) { notify(e.message) }
   }
   async function update(staff, id, fields) {
     const key = staff ? 'employees' : 'products'
@@ -62,7 +73,7 @@ function Workspace({ user, demo, api, notify, initial }) {
     <div hidden={tab !== 0}><Composer {...{ data, user, post, demo }}/></div>
     {(tab === 1 || tab === 2) && <Report key={tab} summary={tab === 2} today={data.today}
       {...{ demo, entries, filters, setFilters, api }}/>}
-    {tab >= 3 && <Directory key={tab} staff={tab === 4} {...{ data, chef, update }}/>}
+    {tab >= 3 && <Directory key={tab} staff={tab === 4} {...{ data, chef, update, archive }}/>}
   </>
 }
 
@@ -101,7 +112,7 @@ function Composer({ data, user, post, demo }) {
   })
   const missing = lines.filter(line => line.price == null).length
   const total = lines.reduce((sum, line) => sum + (line.amount || 0), 0)
-  const choices = open ? data.products.filter(p => (type === 'Все' || (p.item_type || 'Продукт') === type) && matches(p.name + ' ' + p.category, search)) : []
+  const choices = open ? data.products.filter(p => !p.archived && (type === 'Все' || (p.item_type || 'Продукт') === type) && matches(p.name + ' ' + p.category, search)) : []
   function add(p) {
     change({ items: [...items, { product_id: p.id, quantity: '', unit: p.unit || 'кг' }] })
     setSearch('')
@@ -113,6 +124,7 @@ function Composer({ data, user, post, demo }) {
     if (kind === kinds[1] && !reason.trim()) return setError('Укажите причину порчи')
     if (kind === kinds[2] && !data.employees.some(p => p.active && p.id === Number(employee_id))) return setError('Выберите сотрудника')
     for (const [i, item] of items.entries()) {
+      if (lines[i].source.archived) return setError("Уберите удалённую позицию " + (i + 1))
       if (!allowedUnits(lines[i].source).includes(item.unit)) return setError('Единица изменилась в каталоге. Уточните позицию ' + (i + 1))
       if (!/^\d{1,9}([,.]\d{1,3})?$/.test(item.quantity) || numeric(item.quantity) <= 0)
         return setError('Позиция ' + (i + 1) + ' — укажите количество больше нуля, до трёх знаков после запятой')
@@ -150,7 +162,7 @@ function Composer({ data, user, post, demo }) {
           <option value={e.id} key={e.id}>{e.name} · {e.position}</option>)}</select></label>}
       <div className="wo-between wo-rule"><h2>Продукты</h2><small>{items.length} / 100</small></div>
       {lines.map(({ source: p, amount }, i) => <div key={i} className="wo-line">
-        <div><b>{p.name}</b><small>{money(p.price)}{p.price != null && ' / ' + p.unit}</small></div>
+        <div><b>{p.name}{p.archived && " · Удалено"}</b><small>{money(p.price)}{p.price != null && ' / ' + p.unit}</small></div>
         <input aria-label={'Количество ' + p.name} autoFocus={i === lines.length - 1 && !demo} inputMode="decimal" required placeholder="Кол-во" value={items[i].quantity} onChange={e => setLine(i, { quantity: e.target.value })}/>
         <select aria-label={'Единица ' + p.name} value={items[i].unit} onChange={e => setLine(i, { unit: e.target.value })}>
           {!allowedUnits(p).includes(items[i].unit) && <option disabled value={items[i].unit}>Уточните</option>}
@@ -182,16 +194,19 @@ function Composer({ data, user, post, demo }) {
   </form>
 }
 
-function Directory({ data, staff, chef, update }) {
+function Directory({ data, staff, chef, update, archive }) {
   const [type, setType] = useState('Все')
+  const [removed, setRemoved] = useState(false)
   const [query, setQuery] = useState('')
   const [edit, setEdit] = useState(null)
   const [limit, setLimit] = useState(30)
   const list = (staff ? data.employees : data.products).filter(r =>
-    (staff || type === "Все" || (r.item_type || "Продукт") === type) && matches([r.id, r.name, r.category, r.position].join(' '), query))
+    (staff || Boolean(r.archived) === removed) && (staff || type === "Все" || (r.item_type || "Продукт") === type) && matches([r.id, r.name, r.category, r.position].join(' '), query))
   return <section className="wo-panel">
-    <div className="wo-between"><h2>{staff ? 'Сотрудники' : 'Каталог продуктов'} · {list.length}</h2>
-      {chef && <button onClick={() => setEdit(staff ? { name: '', position: '', active: true } :
+    <div className="wo-between"><h2>{staff ? 'Сотрудники' : removed ? 'Удалённые' : 'Каталог продуктов'} · {list.length}</h2>
+      {chef && !staff && <button aria-pressed={removed} onClick={() => {setRemoved(!removed); setQuery(''); setType('Все'); setLimit(30)}}>
+        {removed ? 'К активным' : 'Удалённые · ' + data.products.filter(p => p.archived).length}</button>}
+      {chef && !removed && <button onClick={() => setEdit(staff ? { name: '', position: '', active: true } :
         { name: '', category: '', item_type: type === 'Все' ? 'Продукт' : type })}><Plus size={16}/>Добавить</button>}</div>
     {!staff && <Types value={type} change={setType}/>}
     <div className="wo-search"><Search size={18}/><input type="search" placeholder={staff ? 'Имя или должность' : 'Продукт или категория'}
@@ -202,7 +217,10 @@ function Directory({ data, staff, chef, update }) {
       <div><b>{row.name}</b><small>ID {row.id} · {staff ? row.position : (row.item_type || 'Продукт') + ' · ' + row.category}</small></div>
       {staff ? <small>{row.active ? 'Работает' : 'Не работает'}</small> :
         <span>{money(row.price)}<small>{row.unit ? 'за ' + row.unit : 'Ед. не задана'}</small></span>}
-      {chef && <button onClick={() => setEdit(row)}>{staff ? 'Изменить' : 'Цена и ед.'}</button>}
+      {chef && <div className="wo-between">
+        {!removed && <button onClick={() => setEdit(row)}>{staff ? 'Изменить' : 'Цена и ед.'}</button>}
+        {!staff && <button onClick={() => archive(row)}>{removed ? 'Восстановить' : 'Удалить'}</button>}
+      </div>}
     </div>)}</div>
     {limit < list.length && <button onClick={() => setLimit(limit + 30)}>Показать ещё</button>}
   </section>
@@ -254,8 +272,7 @@ function Editor({ categories, edit, staff, update, close }) {
         {!edit.id && <>
           <label>Тип<select {...bind('item_type')}><option>Продукт</option><option>Полуфабрикат</option></select></label>
           <label>Название<input required maxLength={240} {...bind('name')}/></label>
-          <label>Категория<input required list="wo-categories" maxLength={160} {...bind('category')}/></label>
-          <datalist id="wo-categories">{categories.map(c => <option key={c} value={c}/>)}</datalist>
+          <CategorySelect categories={categories} value={fields.category} onChange={category => setFields({...fields, category})}/>
         </>}
         <label>Единица измерения<select {...bind('unit')}>{units.map(u => <option key={u}>{u}</option>)}</select></label>
         <label>Цена за {fields.unit}, ₽<input inputMode="decimal" placeholder="Без цены" {...bind('price')}/></label>
